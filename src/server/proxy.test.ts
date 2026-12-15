@@ -233,6 +233,10 @@ describe("handleStreamProxy", () => {
         response.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "content-encoding": "gzip" });
         return void response.end(gzipSync(text));
       }
+      if (url.pathname === "/plp/abc") {
+        response.writeHead(200, { "content-type": "application/octet-stream" });
+        return void response.end("#EXTM3U\n#EXTINF:4,\n/plp/seg1\n");
+      }
       response.writeHead(404, { "content-type": "text/plain" });
       response.end("nothing here");
     });
@@ -298,6 +302,13 @@ describe("handleStreamProxy", () => {
     expect(answer.body).toContain(`/api/proxy?url=${encodeURIComponent(at(OKAY, "/hls/seg.ts"))}`);
   });
 
+  it("rewrites extensionless playlists served as application/octet-stream when body starts with #EXTM3U", async () => {
+    const answer = await ask(at(OKAY, "/plp/abc"));
+    expect(answer.statusCode).toBe(200);
+    expect(answer.headers["content-type"]).toBe("application/vnd.apple.mpegurl");
+    expect(answer.body).toContain(`/api/proxy?url=${encodeURIComponent(at(OKAY, "/plp/seg1"))}`);
+  });
+
   it("counts the bytes it sends on and the requests it answers: pieces, parts of a file, playlists, and a piece that screens share", async () => {
     const stats = { bytes: 0, requests: 0, refused: 0 };
     const counting = Fastify();
@@ -355,6 +366,7 @@ describe("handleStreamProxy", () => {
       expect(stats.refused).toBe(before.refused + 4);
       expect((await quiet.inject({ url: `/api/proxy?url=${encodeURIComponent(at(OKAY, "/range.mp4"))}`, headers: { range: "bytes=0-3" } })).statusCode).toBe(403);
       expect((await through("/list.m3u8", "&format=vtt")).statusCode).toBe(403);
+      expect((await through("/plp/abc")).statusCode).toBe(403);
     });
 
     it("carries film from a host it was set up to carry from and from no other: a name under `.space` or `.cyou` is not carried for being one", async () => {

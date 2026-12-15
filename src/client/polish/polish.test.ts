@@ -78,4 +78,31 @@ describe("the stylesheets of the refined layer (src/client/polish)", () => {
       expect(found).toEqual([]);
     });
   }
+
+  it("keeps focused profile/settings/button styles safe from bare :hover color overrides", () => {
+    const sheetsToCheck = [readFileSync(new URL("tv.css", dir), "utf8"), readFileSync(new URL("../tv/tv.css", dir), "utf8")];
+    const guarded = [
+      ".tv-hero-button",
+      ".tv-action",
+      ".tv-action-primary",
+      ".tv-action-danger",
+      ".tv-choice",
+      ".tv-choice-primary",
+      ".tv-choice-danger",
+      ".tv-switch-row",
+      ".tv-profile-tag-copy",
+      ".tv-lang",
+      ".tv-line",
+      ".tv-line-danger",
+      ".tv-key",
+      ".tv-kbd-btn",
+    ];
+    for (const sheet of sheetsToCheck) {
+      const selectors = selectorsOf(withoutComments(sheet)).flatMap((list) => list.split(",").map((s) => s.trim()));
+      for (const target of guarded) {
+        const bareHover = selectors.filter((sel) => sel.endsWith(`${target}:hover`));
+        expect(bareHover, `${target} should use :hover:not(:focus-visible)`).toEqual([]);
+      }
+    }
+  });
 });

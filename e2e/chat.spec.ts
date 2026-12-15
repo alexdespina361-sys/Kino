@@ -991,7 +991,7 @@ test.describe("the chat on the TV", () => {
       await tile(page, bob.name).click();
       if (upright) {
         await expect(page.getByTestId("friend-chat")).toBeVisible();
-        for (const id of ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-together", "friend-plan", "friend-chat"]) {
+        for (const id of ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-tab-watched", "friend-together", "friend-plan", "friend-chat"]) {
           const at = (await page.getByTestId(id).boundingBox())!;
           expect(at.x >= -0.5 && at.x + at.width <= screen.width + 0.5, `${id} in view without sliding`).toBe(true);
         }
@@ -1004,7 +1004,7 @@ test.describe("the chat on the TV", () => {
       expect(head.left, "when he was last online, from the left").toBeGreaterThanOrEqual(-0.5);
       expect(head.right, "when he was last online, to the right").toBeLessThanOrEqual(screen.width + 0.5);
       expect(head.cut, "when he was last online, cut").toBe(false);
-      const chips = ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-together", "friend-plan", "friend-chat", "friend-remove"];
+      const chips = ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-tab-watched", "friend-together", "friend-plan", "friend-chat", "friend-remove"];
       for (const id of chips) {
         await page.getByTestId(id).focus();
         await expect
@@ -1015,7 +1015,7 @@ test.describe("the chat on the TV", () => {
           .toBe(true);
       }
       await page.getByTestId("tv-friend-back").focus();
-      for (let step = 0; step < 5; step++) await page.keyboard.press("ArrowRight");
+      for (let step = 0; step < 6; step++) await page.keyboard.press("ArrowRight");
       await expect(page.getByTestId("friend-chat")).toBeFocused();
       await page.keyboard.press("Enter");
 

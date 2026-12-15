@@ -683,6 +683,41 @@ function SharedRatings({ friend, onOpenTitle }: { friend: Friend; onOpenTitle: O
   );
 }
 
+function SharedWatched({ friend, onOpenTitle }: { friend: Friend; onOpenTitle: OpenTitle }) {
+  const t = useT();
+  const friends = useFriends();
+  const scores = useScores();
+  const { settings } = useSettings();
+  const open: (entry: Entry) => void = onOpenTitle ?? (() => undefined);
+  if (!friend.on) return <p className="muted" data-testid="friend-not-sharing">{t("friends.theirsOff", { name: friend.name })}</p>;
+  if (!friend.activity) {
+    return <p className="muted" data-testid="friend-not-sharing">{activityHint(friend, friendChoices(settings).friendsGet) ?? t("friends.notSharingActivity", { name: friend.name })}</p>;
+  }
+  const now = Date.now();
+  const items = (friends.state?.activity ?? []).filter((item) => item.friend === friend.id);
+  if (items.length === 0) return <p className="muted" data-testid="friend-empty">{t("friends.noWatched", { name: friend.name })}</p>;
+  return (
+    <CardRow title={t("friends.tabWatched")} testId="friend-watched">
+      {items.map((item) => {
+        const entry = entryOfActivity(item, friend.name, now);
+        return (
+          <Card
+            key={entry.id}
+            testId="friend-watched-card"
+            title={entry.title}
+            image={entry.image ?? entry.backdrop}
+            note={entry.note}
+            progress={entry.progress ?? 0}
+            score={scoreOf(scores, entry.url)}
+            playLabel={`${t("rows.open")} ${entry.title}`}
+            onPlay={() => open(entry)}
+          />
+        );
+      })}
+    </CardRow>
+  );
+}
+
 function PlanSheet({ friend, onClose }: { friend: Friend; onClose: () => void }) {
   const t = useT();
   const account = useAccount();
@@ -764,7 +799,8 @@ export function FriendPage({ friendId, onOpenTitle, onGone }: { friendId: string
   const { settings } = useSettings();
   const friend = friends.state?.friends.find((each) => each.id === friendId);
   const ask = useAskTogether();
-  const [tab, setTab] = useState<"lists" | "ratings">("lists");
+  const scores = useScores();
+  const [tab, setTab] = useState<"lists" | "ratings" | "watched">("lists");
   const [asking, setAsking] = useState(false);
   const [planning, setPlanning] = useState(false);
   const [chatting, setChatting] = useState(false);
@@ -778,6 +814,8 @@ export function FriendPage({ friendId, onOpenTitle, onGone }: { friendId: string
   if (!friend) return null;
   const hint = activityHint(friend, friendChoices(settings).friendsGet);
   const unread = waitingFrom(friends.state, friend.id);
+  const recentActivity = (friends.state?.activity ?? []).filter((item) => item.friend === friend.id);
+  const open: (entry: Entry) => void = onOpenTitle ?? (() => undefined);
 
   const remove = async () => {
     setBusy(true);
@@ -828,14 +866,40 @@ export function FriendPage({ friendId, onOpenTitle, onGone }: { friendId: string
         </>
       )}
       {planning && <PlanSheet friend={friend} onClose={() => setPlanning(false)} />}
-      <div className="segmented compact pair" role="radiogroup" aria-label={friend.name}>
-        {(["lists", "ratings"] as const).map((value) => (
+      {friend.on && friend.activity && tab !== "watched" && recentActivity.length > 0 && (
+        <CardRow title={t("friends.activity")} testId="friend-recent-activity">
+          {recentActivity.map((item) => {
+            const entry = entryOfActivity(item, friend.name, Date.now());
+            return (
+              <Card
+                key={entry.id}
+                testId="friend-recent-card"
+                title={entry.title}
+                image={entry.image ?? entry.backdrop}
+                note={entry.note}
+                progress={entry.progress ?? 0}
+                score={scoreOf(scores, entry.url)}
+                playLabel={`${t("rows.open")} ${entry.title}`}
+                onPlay={() => open(entry)}
+              />
+            );
+          })}
+        </CardRow>
+      )}
+      <div className="segmented compact" role="radiogroup" aria-label={friend.name}>
+        {(["lists", "ratings", "watched"] as const).map((value) => (
           <button key={value} role="radio" aria-checked={tab === value} onClick={() => setTab(value)} data-testid={`friend-tab-${value}`}>
-            {t(value === "lists" ? "friends.tabLists" : "friends.tabRatings")}
+            {t(value === "lists" ? "friends.tabLists" : value === "ratings" ? "friends.tabRatings" : "friends.tabWatched")}
           </button>
         ))}
       </div>
-      {tab === "lists" ? <SharedLists friend={friend} onOpenTitle={onOpenTitle} /> : <SharedRatings friend={friend} onOpenTitle={onOpenTitle} />}
+      {tab === "lists" ? (
+        <SharedLists friend={friend} onOpenTitle={onOpenTitle} />
+      ) : tab === "ratings" ? (
+        <SharedRatings friend={friend} onOpenTitle={onOpenTitle} />
+      ) : (
+        <SharedWatched friend={friend} onOpenTitle={onOpenTitle} />
+      )}
       <button className="btn btn-danger btn-block" onClick={() => setAsking(true)} data-testid="friend-remove">
         {t("friends.remove")}
       </button>
@@ -1050,6 +1114,28 @@ export function FriendsHome({ onOpenTitle, onStartParty }: { onOpenTitle: OpenTi
                 onRemove={() => dismiss(item.id)}
               />
             );
+          })}
+        </CardRow>
+      )}
+      {state.activity.length > 0 && (
+        <CardRow title={t("friends.watchingRow")} testId="friends-home-activity">
+          {state.activity.flatMap((item) => {
+            const friendName = nameOf(state.friends, item.friend);
+            if (!friendName) return [];
+            const entry = entryOfActivity(item, friendName, now);
+            return [
+              <Card
+                key={entry.id}
+                testId="friends-activity-card"
+                title={entry.title}
+                image={entry.image ?? entry.backdrop}
+                note={entry.note}
+                progress={entry.progress ?? 0}
+                score={scoreOf(scores, entry.url)}
+                playLabel={`${t("rows.open")} ${entry.title}`}
+                onPlay={() => open(entry)}
+              />,
+            ];
           })}
         </CardRow>
       )}

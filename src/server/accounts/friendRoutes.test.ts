@@ -2,6 +2,7 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ACTIVITY_KEEP_MS,
+  ACTIVITY_PER_FRIEND,
   INVITE_TTL_MS,
   MAX_OPEN_INVITES,
   ONLINE_MS,
@@ -15,8 +16,9 @@ import {
 } from "../../shared";
 import { buildApp } from "../app";
 import { Registry } from "../sessions/registry";
+import { ONLINE_AWAY_MS } from "./friendRoutes";
 import { MemoryPersistence } from "./persistence";
-import { AccountStore, SEEN_WRITE_MS } from "./store";
+import { AccountStore, SEEN_WRITE_MS, type StoreNotice } from "./store";
 
 const apps: FastifyInstance[] = [];
 afterEach(async () => {
@@ -1192,6 +1194,32 @@ describe("what friends watch", () => {
     expect(byTitle["Film 2"]).toMatchObject({ percent: 100, done: true });
     expect(byTitle["The Long Night"]).toMatchObject({ percent: 63, season: 2, episode: 5 });
     expect(byTitle["Film 4"]).not.toHaveProperty("percent");
+  });
+
+  it("returns up to ACTIVITY_PER_FRIEND (12) watched titles even when none are in lists, and only notifies online after 30 minutes away", async () => {
+    const { alex, sam, store } = await friends({ friendsGive: true, friendsGet: true });
+    const progress = Array.from({ length: ACTIVITY_PER_FRIEND + 3 }, (_, i) => card(i + 1, 600, { at: clock.now - i * 1000 }));
+    await alex.keep({ progress });
+    expect((await sam.state()).activity).toHaveLength(ACTIVITY_PER_FRIEND);
+
+    const notices: StoreNotice[] = [];
+    store.onNotice((notice) => notices.push(notice));
+
+    await alex.friends();
+    expect(notices.filter((n) => n.kind === "online")).toHaveLength(1);
+
+    clock.now += 10 * 60_000;
+    await alex.friends();
+    expect(notices.filter((n) => n.kind === "online")).toHaveLength(1);
+
+    clock.now += ONLINE_AWAY_MS;
+    await alex.friends();
+    expect(notices.filter((n) => n.kind === "online")).toHaveLength(2);
+
+    await alex.choose({ friendsPresence: false });
+    clock.now += ONLINE_AWAY_MS;
+    await alex.friends();
+    expect(notices.filter((n) => n.kind === "online")).toHaveLength(2);
   });
 });
 

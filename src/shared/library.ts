@@ -21,6 +21,7 @@ export const sectionOf = (thing: { section?: LibrarySection | undefined; kind?: 
 export const LibraryItemSchema = z.object({
   id: z.string().max(200),
   title: z.string().max(300),
+  aliases: z.array(z.string().max(300)).max(8).optional(),
   year: z.number().int().optional(),
   image: z.string().max(2048).optional(),
   backdrop: z.string().max(2048).optional(),

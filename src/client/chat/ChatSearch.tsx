@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import type { ChatLine } from "../../shared";
 import { useT } from "../i18n";
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, SearchIcon } from "../shared/icons";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 import type { SearchFound } from "./ChatLines";
 import type { ChatSession } from "./useChat";
 import { findInChat } from "./search";
@@ -119,6 +120,18 @@ export function ChatSearchBar({
         {...navigable}
         data-testid="chat-search-box"
       />
+      {nav && (
+        <TvKeyboardButton
+          mode="text"
+          label={t("chat.searchLabel")}
+          value={query}
+          onChange={onQuery}
+          maxLength={100}
+          placeholder={t("chat.search")}
+          buttonClassName="chat-search-step tv-kbd-btn-inline"
+          testId="chat-search-kbd"
+        />
+      )}
       {typed && (
         <span className="chat-search-count" role="status" data-testid="chat-search-count">
           {count === 0 ? t("chat.searchNone") : t("chat.searchCount", { at: at + 1, count })}

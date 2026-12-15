@@ -252,6 +252,81 @@ describe("RomanianSubtitleManager", () => {
     expect(asked.filter((title) => title === "tt1001")).toHaveLength(2);
     expect(manager.getVtt(id(second!))).toContain("Film 1001");
   });
+
+  it("uses 1-step subs.ro/subtitrari/imdbid with strict season filtering (ignores sezonul-10 for season 1, filters before slice)", async () => {
+    const zipS1 = zipOf("Breaking.Bad.S01E01.srt", srt("S1E1 RO"));
+    const zipS10 = zipOf("Breaking.Bad.S10E01.srt", srt("Wrong S10"));
+    const fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://subs.ro/subtitrari/imdbid/0903747") {
+        return new Response(
+          [
+            "breaking-bad-sezonul-5/50",
+            "breaking-bad-sezonul-4/40",
+            "breaking-bad-sezonul-3/30",
+            "breaking-bad-sezonul-10/100",
+            "breaking-bad-sezonul-1/10",
+          ]
+            .map((p) => `<a href="https://subs.ro/subtitrare/descarca/${p}">dl</a>`)
+            .join(""),
+        );
+      }
+      if (url.endsWith("/descarca/breaking-bad-sezonul-1/10")) return new Response(new Uint8Array(zipS1));
+      if (url.endsWith("/descarca/breaking-bad-sezonul-10/100")) return new Response(new Uint8Array(zipS10));
+      return new Response("", { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    const manager = new RomanianSubtitleManager(undefined, fetch);
+    const subs = await manager.getSubtitles({ imdbId: "tt0903747", title: "Breaking Bad", season: 1, episode: 1 });
+    expect(subs).toHaveLength(1);
+    const subId = subs[0]!.url.replace("/api/subtitles/ro/", "").replace(".vtt", "");
+    expect(manager.getVtt(subId)).toContain("S1E1 RO");
+  });
+
+  it("matches Subtitrari-Noi cards by IMDb ID, rejects HTML errors, and prefers exact RegieLive slugs over prefixed movies", async () => {
+    const subNoiZip = zipOf("Inception.2010.ro.srt", srt("Din SubtitrariNoi"));
+    const regieZip = zipOf("Inception.RegieLive.srt", srt("Din RegieLive"));
+    const asked: string[] = [];
+
+    const fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      asked.push(url);
+      if (url === "https://www.subtitrari-noi.ro/paginare_filme.php") {
+        return new Response(
+          `<div><a href='film.php?id=1'>Unrelated Movie</a><a href="https://www.imdb.com/title/tt9999999/">imdb</a><a href="https://subtitrari-noi.ro/Arhive/bad.zip">zip</a></div>` +
+            `<div><a href='film.php?id=2'>Inceputul</a><a href="https://www.imdb.com/title/tt1375666/">imdb</a><a href="/Arhive/inception.zip">zip</a></div>`,
+        );
+      }
+      if (url === "https://www.subtitrari-noi.ro/Arhive/bad.zip") {
+        return new Response("<html>error</html>");
+      }
+      if (url === "https://www.subtitrari-noi.ro/Arhive/inception.zip") {
+        return new Response(new Uint8Array(subNoiZip));
+      }
+      if (url.startsWith("https://subtitrari.regielive.ro/cauta.html")) {
+        return new Response(
+          `<a href="https://subtitrari.regielive.ro/the-crack-inception-43774/">Crack</a>` +
+            `<a href="https://subtitrari.regielive.ro/inception-14880/">Inception</a>`,
+        );
+      }
+      if (url === "https://subtitrari.regielive.ro/inception-14880/") {
+        return new Response(`<a href="/descarca-14880-554185.zip">Descarca</a>`);
+      }
+      if (url === "https://subtitrari.regielive.ro/descarca-14880-554185.zip") {
+        return new Response(new Uint8Array(regieZip));
+      }
+      return new Response("", { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    const manager = new RomanianSubtitleManager(undefined, fetch);
+    const subs = await manager.getSubtitles({ imdbId: "tt1375666", title: "Inception", year: 2010 });
+    expect(asked).not.toContain("https://subtitrari.regielive.ro/the-crack-inception-43774/");
+    expect(asked).not.toContain("https://www.subtitrari-noi.ro/Arhive/bad.zip");
+    expect(subs.map((s) => s.label)).toEqual([
+      "Romanian (Retail / Subtitrari-Noi) · Inception.2010.ro",
+      "Romanian (RegieLive) · Inception.RegieLive",
+    ]);
+  });
 });
 
 describe("siteFetch", () => {

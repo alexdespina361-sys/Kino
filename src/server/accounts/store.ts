@@ -6,6 +6,7 @@ import {
   fillListItem,
   fillProgress,
   friendChoices,
+  isLive,
   LIMITS,
   MAX_PROFILES,
   mergeCollection,
@@ -16,6 +17,7 @@ import {
   resolveSettings,
   SETTING_SCHEMAS,
   takesMessages,
+  titleLink,
   type AvatarId,
   type CollectionName,
   type DeviceKind,
@@ -68,7 +70,14 @@ interface SessionDoc {
   push?: { token: string; profileId: string; at: number };
 }
 
-export type StoreNotice = { kind: "chat"; from: string; to: string } | { kind: "inbox"; from: string; to: string; what: "recommend" | "party" | "together" | "plan" | "planYes" | "planNo" };
+export type StoreNotice =
+  | { kind: "chat"; from: string; to: string }
+  | { kind: "inbox"; from: string; to: string; what: "recommend" | "party" | "together" | "plan" | "planYes" | "planNo" }
+  | { kind: "online"; from: string; to: string }
+  | { kind: "watching"; from: string; to: string; title: string; url: string; season?: number; episode?: number };
+
+export const WATCHING_PUSH_MIN_SECONDS = 180;
+export const WATCHING_PUSH_FRESH_MS = 5 * 60_000;
 
 export const PUSH_TOKEN_PATTERN = /^[A-Za-z0-9:_-]{20,4096}$/;
 interface ProfileData {
@@ -536,6 +545,36 @@ export class AccountStore {
     return this.seen.get(profileId) ?? this.metaOf(profileId)?.profile.seenAt;
   }
 
+  notifyOnline(profileId: string): void {
+    const mine = friendChoices(this.settingsOf(profileId));
+    if (!mine.friends || !mine.friendsPresence) return;
+    for (const friend of this.book.friendsOf(profileId)) {
+      const theirSettings = this.settingsOf(friend.id);
+      const theirs = friendChoices(theirSettings);
+      if (!theirs.friends || !theirs.friendsPresence || theirSettings.friendsLivePush === false || this.talk.isMuted(friend.id, profileId)) continue;
+      this.tell({ kind: "online", from: profileId, to: friend.id });
+    }
+  }
+
+  private notifyWatching(profileId: string, item: LiveProgress): void {
+    const mine = friendChoices(this.settingsOf(profileId));
+    if (!mine.friends || !mine.friendsGive) return;
+    for (const friend of this.book.friendsOf(profileId)) {
+      const theirSettings = this.settingsOf(friend.id);
+      const theirs = friendChoices(theirSettings);
+      if (!theirs.friends || !theirs.friendsGet || theirSettings.friendsLivePush === false || this.talk.isMuted(friend.id, profileId)) continue;
+      this.tell({
+        kind: "watching",
+        from: profileId,
+        to: friend.id,
+        title: item.title,
+        url: item.url,
+        ...(item.season !== undefined ? { season: item.season } : {}),
+        ...(item.episode !== undefined ? { episode: item.episode } : {}),
+      });
+    }
+  }
+
   forgetSeen(profileId: string): void {
     this.seen.delete(profileId);
     const found = this.metaOf(profileId);
@@ -706,6 +745,7 @@ export class AccountStore {
     let played = 0;
     const full = this.syncFull(profileId);
     let weight = 0;
+    let watchingCandidate: LiveProgress | undefined;
 
     for (const name of COLLECTIONS) {
       const map = profile.collections[name];
@@ -723,6 +763,20 @@ export class AccountStore {
         map.set(winner.key, { item: winner, rev });
         stamped = true;
         if (sameJson(winner, sent)) echo.add(`${name}:${winner.key}`);
+        if (name === "progress" && isLive(winner)) {
+          const item = winner as LiveProgress;
+          if (item.done !== true && item.position >= WATCHING_PUSH_MIN_SECONDS && now - item.at <= WATCHING_PUSH_FRESH_MS) {
+            const prev = have && isLive(have) ? (have as LiveProgress) : undefined;
+            const newlyActive =
+              !prev ||
+              prev.done === true ||
+              prev.position < WATCHING_PUSH_MIN_SECONDS ||
+              titleLink(prev.url) !== titleLink(item.url) ||
+              prev.season !== item.season ||
+              prev.episode !== item.episode;
+            if (newlyActive && (!watchingCandidate || item.at >= watchingCandidate.at)) watchingCandidate = item;
+          }
+        }
       }
       const pruning = this.prune(map, name, now);
       pruned = pruning.changed || pruned;
@@ -738,6 +792,7 @@ export class AccountStore {
     }
     if (stamped) profile.rev = rev;
     if (stamped || pruned) this.touch(`pdata:${profileId}`);
+    if (watchingCandidate) this.notifyWatching(profileId, watchingCandidate);
 
     const answer = (name: CollectionName) => [...profile.collections[name].values()].filter((entry) => entry.rev > since && !echo.has(`${name}:${entry.item.key}`)).map((entry) => entry.item);
     return {

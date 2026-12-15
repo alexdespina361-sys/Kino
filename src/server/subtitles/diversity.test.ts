@@ -18,6 +18,19 @@ describe("diversity subtitle cleanup", () => {
     expect(inferSubtitleSource({ id: 6, label: "English · Film.2024.1080p.WEB-DL", url: crowd(1) })).toBe("opensubtitles");
     expect(inferSubtitleSource({ id: 7, label: "English", url: `/api/proxy?url=${encodeURIComponent("https://cdn.example/captions/en.vtt")}&format=vtt` })).toBe("provider");
     expect(inferSubtitleSource({ id: 8, label: "English", url: `/api/proxy?url=${encodeURIComponent("https://vixsrc.to/sub.vtt")}&format=vtt` })).toBe("vixsrc");
+    expect(inferSubtitleSource({ id: 9, label: "English", url: `/api/proxy?url=${encodeURIComponent("https://cache.vdrk.site/v3/movie/27205/English.vtt")}&format=vtt` })).toBe("vdrk");
+    expect(inferSubtitleSource({ id: 10, label: "English · 0tv", url: "/api/subtitles/fallback/gd_1_s1e1_en-gestdown.vtt" })).toBe("gestdown");
+    expect(inferSubtitleSource({ id: 11, label: "English · BluRay", url: "/api/subtitles/fallback/yts_1_en-yts.vtt" })).toBe("yts");
+    expect(inferSubtitleSource({ id: 12, label: "Romanian (RegieLive) · Inception", url: "/api/subtitles/ro/regie_1.vtt" })).toBe("romanian");
+  });
+
+  it("ranks Kino Official before Romanian community sites for Romanian tracks", () => {
+    const tracks = [
+      { id: 0, lang: "ro", label: "Română · Subs.ro", url: "/api/subtitles/ro/1.vtt" },
+      { id: 1, lang: "ro", label: "Română · Kino Official", url: "/api/subtitles/official/hash.vtt" },
+    ];
+    const filtered = filterDiverseSubtitles(tracks);
+    expect(filtered[0]!.url).toBe("/api/subtitles/official/hash.vtt");
   });
 
   it("keeps the stream's own caption first, ahead of three well-named crowd files", () => {

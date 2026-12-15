@@ -1,11 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { extraNamesIn } from "../shared/names";
 import { ShownTitle } from "../shared/Shown";
-import { forChildren, isWanted, LibraryItemsSchema, LibrarySchema, sectionOf, wantedSections, type Library as LibraryData, type LibraryItem, type LibraryRow, type LibrarySection, type PlayHint } from "../../shared";
+import { forChildren, isNameLanguage, isWanted, LibraryItemsSchema, LibrarySchema, sectionOf, wantedSections, type Library as LibraryData, type LibraryItem, type LibraryRow, type LibrarySection, type PlayHint } from "../../shared";
 import { listEntryOf, hintOf, listName } from "../account/cards";
 import type { ListEntry } from "../account/profileStore";
 import { scoreOf, useScores } from "../account/ratings";
 import { useProfileData } from "../account/store";
-import { rowTitle, useT } from "../i18n";
+import { rowTitle, useLanguage, useT } from "../i18n";
 import { useProfileHold } from "../shared/profileHold";
 import { failedShelves, feed, hasMoreShelves, hasMoreTitles, loadingShelves, loadingTitles, pageRows, ROW_CAP, useFeed } from "../shared/feed";
 import { hueOf, Poster, posterSizes, sharper } from "../shared/Poster";
@@ -126,6 +127,7 @@ export function Library({
   mode?: LibraryMode;
 }) {
   const t = useT();
+  const language = useLanguage();
   const toggleFor = useListToggle(onPick);
   const scores = useScores();
   const searchPage = mode === "search";
@@ -213,28 +215,31 @@ export function Library({
       return;
     }
     setSearchFailed(false);
+    const searchLang = isNameLanguage(language) ? language : undefined;
+    const searchKey = `${searchLang ?? ""}|${q}`;
 
-    if (kept.found?.query === q) {
+    if (kept.found?.query === searchKey) {
       setAnswers(kept.found.answers);
       setSearching(false);
       return;
     }
 
-    const local = matchLocal(feed.index, library?.rows ?? [], q);
-    setAnswers((before) => (before && q.length >= 2 ? mergeAnswers(local, keepMatching(before, q), q) : local));
+    const extraNames = extraNamesIn(language);
+    const local = matchLocal(feed.index, library?.rows ?? [], q, extraNames);
+    setAnswers((before) => (before && q.length >= 2 ? mergeAnswers(local, keepMatching(before, q, extraNames), q, extraNames) : local));
     if (q.length < 2) return setSearching(false);
     setSearching(true);
 
     const controller = new AbortController();
     const timer = setTimeout(() => {
       Promise.resolve()
-        .then(() => fetch(`/api/library/search?q=${encodeURIComponent(q)}`, { signal: controller.signal }))
+        .then(() => fetch(`/api/library/search?q=${encodeURIComponent(q)}${searchLang ? `&lang=${searchLang}` : ""}`, { signal: controller.signal }))
         .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`search answered ${res.status}`))))
         .then((body: unknown) => {
           const parsed = LibraryItemsSchema.parse(body);
           feed.learn(parsed.items);
-          const found = mergeAnswers(local, { items: parsed.items, exact: parsed.exact ?? parsed.items.length }, q);
-          kept.found = { query: q, answers: found };
+          const found = mergeAnswers(local, { items: parsed.items, exact: parsed.exact ?? parsed.items.length }, q, extraNames);
+          kept.found = { query: searchKey, answers: found };
           setAnswers(found);
           setSearching(false);
         })
@@ -249,7 +254,7 @@ export function Library({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, library, searchTry]);
+  }, [query, library, searchTry, language]);
 
   useEffect(() => {
     if (!searchFailed) return;

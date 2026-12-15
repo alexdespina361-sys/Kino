@@ -1211,4 +1211,37 @@ describe("the video checks of a search", () => {
     expect(await probePlayback(2, "movie", probe as never, cache, Date.now, 5_000, slots, 50)).toEqual({ ok: false });
     expect(cache.get("movie:2")?.status).toBe(404);
   });
+
+  it("preserves anime items in search and similar results even when data.vidsrc.sh returns 404", async () => {
+    const getTmdb = vi.fn(async () =>
+      json({
+        results: [
+          {
+            id: 209867,
+            media_type: "tv",
+            name: "Frieren: Beyond Journey's End",
+            first_air_date: "2023-09-29",
+            original_language: "ja",
+            genre_ids: [16],
+            poster_path: "/frieren.jpg",
+          },
+          {
+            id: 999999,
+            media_type: "movie",
+            title: "Missing Live Action Movie",
+            release_date: "2022-01-01",
+            original_language: "en",
+            genre_ids: [18],
+            poster_path: "/missing.jpg",
+          },
+        ],
+      }),
+    );
+    const probe = vi.fn(async () => json({ status_code: 404 }));
+    const source = filmpireSource({ fetch: getTmdb as never, probeFetch: probe as never, verifyPlayback: true, filterTrash: false });
+    const searchItems = await source.search!("frieren");
+    expect(searchItems.map((i) => i.title)).toEqual(["Frieren: Beyond Journey's End"]);
+    const similarItems = await source.similar!("https://filmpire.sc/watch/209867?s=1&e=1");
+    expect(similarItems.map((i) => i.title)).toEqual(["Frieren: Beyond Journey's End"]);
+  });
 });

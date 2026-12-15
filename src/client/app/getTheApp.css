@@ -27,7 +27,7 @@
   padding: 0 20px;
   border-radius: 999px;
   background: var(--accent, #e50914);
-  color: #fff;
+  color: var(--accent-ink, #fff);
   font-size: 0.95rem;
   font-weight: 700;
   text-decoration: none;
@@ -65,7 +65,7 @@
   padding: 0 16px;
   border-radius: 999px;
   background: var(--accent, #e50914);
-  color: #fff;
+  color: var(--accent-ink, #fff);
   font-weight: 700;
   text-decoration: none;
 }

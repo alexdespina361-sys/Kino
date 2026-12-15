@@ -1367,7 +1367,7 @@ https://vixsrc.to/720p.m3u8`;
         return {
           ok: true,
           status: 200,
-          text: async () => `<html><script>window.masterPlaylist = { url: "https://vixsrc.to/playlist/671", token: "tok123", expires: "999999" };</script></html>`,
+          text: async () => `<html><script>window.canPlayFHD = true; window.masterPlaylist = { url: "https://vixsrc.to/playlist/671", token: "tok123", expires: "999999" };</script></html>`,
         };
       }
       if (u.includes("vixsrc.to/playlist/671")) {
@@ -1378,7 +1378,7 @@ https://vixsrc.to/720p.m3u8`;
 
     const res = await resolveVixSrcStream(fakeFetch, "671", false);
     expect(res).not.toBeNull();
-    expect(res?.streamUrl).toBe("https://vixsrc.to/playlist/671?ub=1&token=tok123&expires=999999&h=1");
+    expect(res?.streamUrl).toBe("https://vixsrc.to/playlist/671?token=tok123&expires=999999&h=1");
     expect(res?.type).toBe("hls");
     expect(res?.subtitles).toHaveLength(2);
     expect(res?.subtitles[0]?.lang).toBe("en");
@@ -1581,4 +1581,122 @@ describe("the next episode of a show", () => {
     expect(absoluteEpisodeOf([{ season_number: 2, episode_count: 16 }], 2, 62)).toBeUndefined();
   });
 });
+
+describe("VidLink and VixSrc playback hardening", () => {
+  it("filters dead mwVault / DASH URLs, sorts H.264 before HEVC, and labels /msubt/ captions after human captions", async () => {
+    const seenHeaders: Array<HeadersInit | undefined> = [];
+    const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
+      seenHeaders.push(init?.headers);
+      const u = String(url);
+      if (u.includes("/api/b/movie/")) {
+        if (seenHeaders.length === 1) {
+          return Response.json({
+            sourceId: "mwVault",
+            linkType: 2,
+            stream: { playlist: "https://www.fzmovies.cms/bad.html/season-0/episode-0-r480P" },
+          });
+        }
+        return Response.json({
+          linkType: 2,
+          stream: {
+            linkType: 2,
+            playlist: "https://sbcdn7.hakunaymatata.com/dash/manifest.mpd",
+            type: "dash",
+            qualities: {
+              "1080": { url: "https://bcdn.hakunaymatata.com/1080-hevc.mp4", type: "mp4", codecName: "hevc", linkType: 2 },
+              "720": { url: "https://bcdn1.hakunaymatata.com/720-h264.mp4", type: "mp4", codecName: "h264", linkType: 2 },
+              "480": { url: "https://ailok.pe/info/dead", type: "mp4" },
+            },
+            captions: [
+              { url: "https://cc.vidlink.pro/msubt/en.vtt", language: "English" },
+              { url: "https://cc.vidlink.pro/subtitle/en.vtt", language: "English" },
+            ],
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const deadRes = await resolveVidLinkStream(fakeFetch, "999", false);
+    expect(deadRes).toBeNull();
+    expect((seenHeaders[0] as Record<string, string>)["X-Playback-Environment"]).toBe("standard");
+
+    const okRes = await resolveVidLinkStream(fakeFetch, "550", false);
+    expect(okRes).not.toBeNull();
+    expect(okRes?.streamUrl).toBe("https://bcdn.hakunaymatata.com/720-h264.mp4");
+    expect(okRes?.qualities.map((q) => q.label)).toEqual(["720p", "1080p"]);
+    expect(okRes?.captions.map((c) => c.label)).toEqual(["English", "English · Auto"]);
+  });
+
+  it("rejects VixSrc 403/Italian-only playlists and unwraps .m3u8 subtitle wrappers to real .vtt URLs", async () => {
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("vixsrc.to/api/movie/403")) {
+        return { ok: true, status: 200, json: async () => ({ src: "https://vixsrc.to/embed/movie/403" }) };
+      }
+      if (u.includes("vixsrc.to/embed/movie/403")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<script>window.masterPlaylist = { url: "https://vixsrc.to/playlist/403", token: "t", expires: "9" };</script>`,
+        };
+      }
+      if (u.includes("vixsrc.to/playlist/403")) {
+        return { ok: false, status: 403, text: async () => "Forbidden" };
+      }
+
+      if (u.includes("vixsrc.to/api/movie/496243")) {
+        return { ok: true, status: 200, json: async () => ({ src: "https://vixsrc.to/embed/movie/496243" }) };
+      }
+      if (u.includes("vixsrc.to/embed/movie/496243")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<script>window.masterPlaylist = { url: "https://vixsrc.to/playlist/496243", token: "t", expires: "9" };</script>`,
+        };
+      }
+      if (u.includes("vixsrc.to/playlist/496243")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="ita-forced",LANGUAGE="it",URI="https://vixsrc.to/sub/it.vtt"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://vixsrc.to/720.m3u8`,
+        };
+      }
+
+      if (u.includes("vixsrc.to/api/movie/27205")) {
+        return { ok: true, status: 200, json: async () => ({ src: "https://vixsrc.to/embed/movie/27205" }) };
+      }
+      if (u.includes("vixsrc.to/embed/movie/27205")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<script>window.canPlayFHD = false; window.masterPlaylist = { url: "https://vixsrc.to/playlist/27205", token: "tk", expires: "99" };</script>`,
+        };
+      }
+      if (u.includes("vixsrc.to/playlist/27205?type=subtitle&rendition=en")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `#EXTM3U\n#EXT-X-TARGETDURATION:10\nhttps://cdn.vix.test/subs/inception-en.vtt\n#EXT-X-ENDLIST`,
+        };
+      }
+      if (u.includes("vixsrc.to/playlist/27205")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Italiano",DEFAULT=YES,LANGUAGE="it",URI="it.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",DEFAULT=NO,LANGUAGE="en",URI="en.m3u8"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="English",LANGUAGE="en",URI="https://vixsrc.to/playlist/27205?type=subtitle&rendition=en"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://vixsrc.to/720.m3u8`,
+        };
+      }
+      return { ok: false, status: 404 };
+    }) as unknown as typeof fetch;
+
+    expect(await resolveVixSrcStream(fakeFetch, "403", false)).toBeNull();
+    expect(await resolveVixSrcStream(fakeFetch, "496243", false, null, null, 3000, "ko")).toBeNull();
+
+    const ok = await resolveVixSrcStream(fakeFetch, "27205", false, null, null, 3000, "en");
+    expect(ok?.streamUrl).toBe("https://vixsrc.to/playlist/27205?token=tk&expires=99");
+    expect(ok?.subtitles[0]?.url).toContain(encodeURIComponent("https://cdn.vix.test/subs/inception-en.vtt"));
+  });
+});
+
 

@@ -326,7 +326,7 @@ function columnsFor(p: MenuProps, { groups, shown, details, setSeason, setting, 
       ...(group.tracks.length > 1 ? { detail: String(group.tracks.length) } : {}),
       active: playing?.key === group.key,
       onFocus: () => setLanguage(group.key),
-      pick: () => p.onSubtitle(playing?.key === group.key ? subtitles!.current : (startTrack(group.tracks, Boolean(p.anime)) ?? group.tracks[0]!).id),
+      pick: () => p.onSubtitle(playing?.key === group.key ? subtitles!.current : (startTrack(group.tracks, true) ?? group.tracks[0]!).id),
     });
     columns.push({
       title: t("player.subtitleLanguage"),

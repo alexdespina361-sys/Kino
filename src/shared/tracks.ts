@@ -57,12 +57,15 @@ export function versionLabel(track: TrackLike, languageNames: string | readonly 
 
 const word = (pattern: string) => new RegExp(`(?:^|[^a-z0-9])(?:${pattern})(?![a-z0-9])`, "i");
 const RELEASES = [word("web(?:-?dl|-?rip)?|amzn|nf|hmax|dsnp|atvp|hulu"), word("blu-?ray|bdrip|brrip|bdremux"), word("dvd[a-z0-9]*")];
-const PARTIAL = word("songs?|forced");
-const PARTIAL_RANK = RELEASES.length + 1;
+const LOW_QUALITY = word("(?:hd|r[456])?cam(?:rip)?|telesync|ts|hdts|telecine|tc|workprint|dvdscr|screener|r[456]");
+const PARTIAL = word("songs?|forced|cd[.\\s_-]*[12]|part[.\\s_-]*[12][.\\s_-]*of[.\\s_-]*2");
+const LOW_QUALITY_RANK = RELEASES.length + 1;
+const PARTIAL_RANK = RELEASES.length + 2;
 
 export function releaseRank(label: string): number {
   if (label.endsWith(` · ${OFFICIAL_NAME}`)) return -1;
   if (PARTIAL.test(label)) return PARTIAL_RANK;
+  if (LOW_QUALITY.test(label)) return LOW_QUALITY_RANK;
   const rank = RELEASES.findIndex((kind) => kind.test(label));
   return rank < 0 ? RELEASES.length : rank;
 }

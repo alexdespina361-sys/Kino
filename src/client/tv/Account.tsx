@@ -23,6 +23,7 @@ import { QrCode } from "../shared/QrCode";
 import { handHeld } from "../shared/backButton";
 import { BackButton, Screen } from "./Idle";
 import { NameKeys } from "./NameKeys";
+import { TvKeyboardButton } from "./TvKeyboard";
 import { TvPinAsk, TvPinSetup } from "./Pin";
 import { TvCode } from "./TvCode";
 
@@ -241,19 +242,22 @@ function TvApprove({ onClose }: { onClose: () => void }) {
       <form className="auth-form auth-tv" onSubmit={(event) => event.preventDefault()} noValidate>
         <label className="auth-field">
           <span>{t("link.enterCode")}</span>
-          <input
-            className="tv-link-input"
-            data-testid="tv-approve-input"
-            data-nav
-            autoComplete="off"
-            autoCapitalize="characters"
-            autoCorrect="off"
-            spellCheck={false}
-            maxLength={9}
-            placeholder="ABCD-2345"
-            value={typed}
-            onChange={(event) => change(event.target.value)}
-          />
+          <div className="tv-kbd-wrap">
+            <input
+              className="tv-link-input"
+              data-testid="tv-approve-input"
+              data-nav
+              autoComplete="off"
+              autoCapitalize="characters"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={9}
+              placeholder="ABCD-2345"
+              value={typed}
+              onChange={(event) => change(event.target.value)}
+            />
+            <TvKeyboardButton mode="code" label={t("link.enterCode")} value={typed} onChange={change} format={typedLinkCode} maxLength={9} placeholder="ABCD-2345" testId="tv-approve-kbd" />
+          </div>
         </label>
       </form>
       <BackButton onClick={onClose} testId="tv-approve-back" />
@@ -754,16 +758,29 @@ function TvDeleteAccount({ onBack, onGone }: { onBack: () => void; onGone: () =>
         {ready && !googleOnly && (
           <label className="auth-field">
             <span>{t("auth.password")}</span>
-            <PasswordInput
-              value={password}
-              onChange={(event) => {
-                setPassword(event.target.value);
-                setProblem(null);
-              }}
-              autoComplete="current-password"
-              data-nav
-              data-testid="delete-password"
-            />
+            <div className="tv-kbd-wrap">
+              <PasswordInput
+                value={password}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setProblem(null);
+                }}
+                autoComplete="current-password"
+                data-nav
+                data-testid="delete-password"
+              />
+              <TvKeyboardButton
+                mode="password"
+                label={t("auth.password")}
+                value={password}
+                onChange={(next) => {
+                  setPassword(next);
+                  setProblem(null);
+                }}
+                maxLength={200}
+                testId="delete-password-kbd"
+              />
+            </div>
           </label>
         )}
         {problem && (

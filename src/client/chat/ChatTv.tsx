@@ -9,6 +9,7 @@ import { actionForKey } from "../tv/keys";
 import { BackButton, Screen } from "../tv/Idle";
 import { appendTo } from "../tv/librarySearch";
 import { NameKeys } from "../tv/NameKeys";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 import { ChatLines, PickedActions, type PersonalLines } from "./ChatLines";
 import { ChatMediaTv } from "./ChatMedia";
 import { ChatPanel } from "./ChatPanel";
@@ -548,22 +549,35 @@ export function ReadTv({
                         onFocused={() => setPanel(false)}
                       />
                     ) : (
-                      <input
-                        ref={box}
-                        className="tv-chat-box"
-                        type="text"
-                        value={draft}
-                        maxLength={CHAT_TEXT_MAX}
-                        autoComplete="off"
-                        autoCapitalize="sentences"
-                        enterKeyHint="send"
-                        aria-label={t("chat.messageLabel")}
-                        placeholder={t("chat.placeholder")}
-                        onChange={(event) => type(event.target.value)}
-                        data-nav
-                        data-autofocus
-                        data-testid="tv-chat-box"
-                      />
+                      <>
+                        <input
+                          ref={box}
+                          className="tv-chat-box"
+                          type="text"
+                          value={draft}
+                          maxLength={CHAT_TEXT_MAX}
+                          autoComplete="off"
+                          autoCapitalize="sentences"
+                          enterKeyHint="send"
+                          aria-label={t("chat.messageLabel")}
+                          placeholder={t("chat.placeholder")}
+                          onChange={(event) => type(event.target.value)}
+                          data-nav
+                          data-autofocus
+                          data-testid="tv-chat-box"
+                        />
+                        <TvKeyboardButton
+                          mode="text"
+                          label={t("chat.messageLabel")}
+                          value={draft}
+                          onChange={type}
+                          onSubmit={() => void submit()}
+                          maxLength={CHAT_TEXT_MAX}
+                          placeholder={t("chat.placeholder")}
+                          buttonClassName="tv-kbd-btn-inline"
+                          testId="tv-chat-box-kbd"
+                        />
+                      </>
                     )}
                   </div>
                   <button

@@ -66,6 +66,14 @@ describe("mergeAnswers", () => {
     const swapped = mergeAnswers({ items: [item("a", "Dune")], exact: 1 }, { items: [item("a", "Dune"), item("c1", "Dust")], exact: 0 }, "dune");
     expect(swapped.exact).toBe(1);
     expect(ids(swapped.items)).toEqual(["a", "c1"]);
+
+    const withAlias = mergeAnswers(
+      { items: [item("gf", "The Godfather")], exact: 1 },
+      { items: [{ ...item("gf", "The Godfather"), aliases: ["Nașul"] }, { id: "ro", title: "Părinții au dreptate", url: "/ro" }], exact: 0 },
+      "nasul",
+    );
+    expect(withAlias.items[0]?.aliases).toEqual(["Nașul"]);
+    expect(ids(matchLocal(new TitleIndex([{ id: "ro", title: "Părinții au dreptate", url: "/ro" }]), [], "parintii au dreptate").items)).toEqual(["ro"]);
   });
 
   it("shows no more than thirty of the closest others", () => {

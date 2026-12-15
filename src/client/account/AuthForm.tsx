@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } 
 import { PROFILE_NAME_MAX, type Me } from "../../shared";
 import { useT } from "../i18n";
 import { useBack } from "../tv/dpad";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 import { useAccount } from "./AccountProvider";
 import { describeError } from "./errors";
 import { GoogleButton } from "./GoogleButton";
@@ -114,41 +115,85 @@ export function AuthForm({ initialMode = "signIn", onDone, onMode, onWarning, tv
       <GoogleButton tv={tv} />
       <label className="auth-field" htmlFor={`${id}-email`}>
         <span>{t("auth.email")}</span>
-        <input
-          id={`${id}-email`}
-          data-testid="auth-email"
-          type="text"
-          autoComplete="username"
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-          enterKeyHint="next"
-          autoFocus={autoFocus}
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          {...nav}
-          {...(tv ? { "data-autofocus": true } : {})}
-        />
+        {tv ? (
+          <div className="tv-kbd-wrap">
+            <input
+              id={`${id}-email`}
+              data-testid="auth-email"
+              type="text"
+              autoComplete="username"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="next"
+              autoFocus={autoFocus}
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              {...nav}
+              data-autofocus
+            />
+            <TvKeyboardButton mode="email" label={t("auth.email")} value={email} onChange={setEmail} maxLength={320} testId="auth-email-kbd" />
+          </div>
+        ) : (
+          <input
+            id={`${id}-email`}
+            data-testid="auth-email"
+            type="text"
+            autoComplete="username"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            enterKeyHint="next"
+            autoFocus={autoFocus}
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            {...nav}
+          />
+        )}
       </label>
       <label className="auth-field" htmlFor={`${id}-password`}>
         <span>{t("auth.password")}</span>
-        {tv ? <input {...passwordField} type="password" {...nav} /> : <PasswordInput {...passwordField} />}
+        {tv ? (
+          <div className="tv-kbd-wrap">
+            <input {...passwordField} type="password" {...nav} />
+            <TvKeyboardButton mode="password" label={t("auth.password")} value={password} onChange={setPassword} maxLength={200} testId="auth-password-kbd" />
+          </div>
+        ) : (
+          <PasswordInput {...passwordField} />
+        )}
         {signingUp && <small data-testid="auth-password-hint">{t(password ? "auth.passwordHint" : "auth.noPasswordNote")}</small>}
       </label>
       {signingUp && (
         <label className="auth-field" htmlFor={`${id}-nickname`}>
           <span>{t("auth.nickname")}</span>
-          <input
-            id={`${id}-nickname`}
-            data-testid="auth-nickname"
-            type="text"
-            autoComplete="nickname"
-            enterKeyHint="go"
-            maxLength={PROFILE_NAME_MAX}
-            value={nickname}
-            onChange={(event) => setNickname(event.target.value)}
-            {...nav}
-          />
+          {tv ? (
+            <div className="tv-kbd-wrap">
+              <input
+                id={`${id}-nickname`}
+                data-testid="auth-nickname"
+                type="text"
+                autoComplete="nickname"
+                enterKeyHint="go"
+                maxLength={PROFILE_NAME_MAX}
+                value={nickname}
+                onChange={(event) => setNickname(event.target.value)}
+                {...nav}
+              />
+              <TvKeyboardButton mode="text" label={t("auth.nickname")} value={nickname} onChange={setNickname} maxLength={PROFILE_NAME_MAX} testId="auth-nickname-kbd" />
+            </div>
+          ) : (
+            <input
+              id={`${id}-nickname`}
+              data-testid="auth-nickname"
+              type="text"
+              autoComplete="nickname"
+              enterKeyHint="go"
+              maxLength={PROFILE_NAME_MAX}
+              value={nickname}
+              onChange={(event) => setNickname(event.target.value)}
+              {...nav}
+            />
+          )}
           <small>{t("auth.nicknameHint")}</small>
         </label>
       )}

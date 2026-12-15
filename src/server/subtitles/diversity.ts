@@ -7,6 +7,9 @@ export type SubtitleSource =
   | "official"
   | "provider"
   | "vixsrc"
+  | "vdrk"
+  | "gestdown"
+  | "yts"
   | "opensubtitles"
   | "romanian"
   | "tvsubtitles"
@@ -25,7 +28,16 @@ export function inferSubtitleSource(track: SubtitleTrack & { source?: SubtitleSo
   if (u.includes("/api/subtitles/official/") || l.includes("kino official")) {
     return "official";
   }
-  if (u.includes("/api/subtitles/ro/") || l.includes("subs.ro") || l.includes("subtitrari-noi") || l.includes("titrari") || l.includes("retail / subtitrari")) {
+  if (u.includes("vdrk.site")) {
+    return "vdrk";
+  }
+  if (u.includes("-gestdown") || u.includes("gestdown") || l.includes("gestdown")) {
+    return "gestdown";
+  }
+  if (u.includes("-yts") || u.includes("yts-subs") || u.includes("yifysubtitles") || l.includes("(yts)")) {
+    return "yts";
+  }
+  if (u.includes("/api/subtitles/ro/") || l.includes("subs.ro") || l.includes("subtitrari-noi") || l.includes("titrari") || l.includes("regielive") || l.includes("retail / subtitrari")) {
     return "romanian";
   }
   if (u.includes("/api/subtitles/fallback/") || u.includes("tvsubtitles") || l.includes("tvsubtitles")) {
@@ -46,7 +58,7 @@ export function inferSubtitleSource(track: SubtitleTrack & { source?: SubtitleSo
 export function computeTrackScore(track: SubtitleTrack): number {
   const label = track.label || "";
   const rank = releaseRank(label);
-  const baseRankScore = (4 - Math.min(rank, 4)) * 25;
+  const baseRankScore = (5 - Math.min(rank, 5)) * 25;
   const keywordScore = subtitleQualityScore(label);
   return baseRankScore + keywordScore;
 }
@@ -131,8 +143,8 @@ export function filterDiverseSubtitles(
     }
 
     const priorityOrder: SubtitleSource[] = lang === "ro"
-      ? ["romanian", "official", "provider", "vixsrc", "opensubtitles", "tvsubtitles", "subdl"]
-      : ["official", "provider", "vixsrc", "opensubtitles", "tvsubtitles", "subdl", "romanian"];
+      ? ["official", "provider", "vdrk", "romanian", "yts", "gestdown", "vixsrc", "opensubtitles", "tvsubtitles", "subdl"]
+      : ["official", "provider", "vdrk", "gestdown", "yts", "vixsrc", "opensubtitles", "tvsubtitles", "subdl", "romanian"];
 
     let bestSource: SubtitleSource | undefined;
     for (const cand of priorityOrder) {

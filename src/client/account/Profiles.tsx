@@ -3,6 +3,7 @@ import { AVATAR_IDS, MAX_PROFILES, PROFILE_NAME_MAX, type AvatarId, type Profile
 import { useT } from "../i18n";
 import { PencilIcon, PlusIcon, TrashIcon } from "../shared/icons";
 import { useBackFirst } from "../tv/dpad";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 import { Avatar } from "./Avatar";
 import { describeError } from "./errors";
 
@@ -105,16 +106,32 @@ export function ProfileEditor({ profile, taken = [], onSave, onCancel, onDelete,
       </div>
       <label className="auth-field">
         <span>{t("profiles.name")}</span>
-        <input
-          data-testid="profile-name-input"
-          value={name}
-          maxLength={PROFILE_NAME_MAX}
-          autoComplete="off"
-          autoCapitalize="words"
-          enterKeyHint="done"
-          onChange={(event) => setName(event.target.value)}
-          {...nav}
-        />
+        {tv ? (
+          <div className="tv-kbd-wrap">
+            <input
+              data-testid="profile-name-input"
+              value={name}
+              maxLength={PROFILE_NAME_MAX}
+              autoComplete="off"
+              autoCapitalize="words"
+              enterKeyHint="done"
+              onChange={(event) => setName(event.target.value)}
+              {...nav}
+            />
+            <TvKeyboardButton mode="text" label={t("profiles.name")} value={name} onChange={setName} maxLength={PROFILE_NAME_MAX} testId="profile-name-kbd" />
+          </div>
+        ) : (
+          <input
+            data-testid="profile-name-input"
+            value={name}
+            maxLength={PROFILE_NAME_MAX}
+            autoComplete="off"
+            autoCapitalize="words"
+            enterKeyHint="done"
+            onChange={(event) => setName(event.target.value)}
+            {...nav}
+          />
+        )}
       </label>
       <fieldset className="avatar-picker">
         <legend>{t("profiles.picture")}</legend>

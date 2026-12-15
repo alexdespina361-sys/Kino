@@ -224,6 +224,7 @@ export const SETTING_SCHEMAS = {
   sections: z.array(z.enum(["movie", "series", "cartoon", "anime"])).min(1).max(4),
   titleNotices: z.boolean(),
   publicWatching: z.boolean(),
+  friendsLivePush: z.boolean(),
 } as const;
 export type SettingKey = keyof typeof SETTING_SCHEMAS;
 export const SETTING_KEYS = Object.keys(SETTING_SCHEMAS) as SettingKey[];

@@ -333,4 +333,17 @@ describe("TitleIndex", () => {
     expect(names(own.find("dragon"))).toEqual([]);
     expect(names(own.find("piece"))).toEqual(["One Piece"]);
   });
+
+  it("matches Romanian diacritics queries and ASCII queries interchangeably, including cedilla and localized aliases", () => {
+    const own = new TitleIndex([
+      { id: "ro-1", title: "Părinții au dreptate", url: "/ro-1" },
+      { id: "ro-2", title: "Părinţii de altădată", url: "/ro-2" },
+      { id: "gf", title: "The Godfather", aliases: ["Nașul"], url: "/gf" },
+    ]);
+    expect(names(own.search("parintii au dreptate").items)).toEqual(["Părinții au dreptate"]);
+    expect(names(own.find("Părinții au dreptate"))).toEqual(["Părinții au dreptate"]);
+    expect(names(own.find("parintii de altadata"))).toEqual(["Părinţii de altădată"]);
+    expect(names(own.find("nasul"))).toEqual(["The Godfather"]);
+    expect(names(own.search("nașul").items)).toEqual(["The Godfather"]);
+  });
 });

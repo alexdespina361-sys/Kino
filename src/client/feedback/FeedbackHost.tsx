@@ -578,6 +578,7 @@ export function FeedbackHost({ options, onClose }: HostProps) {
                 onSend={() => void submit()}
                 onWhere={() => go({ name: "where" })}
                 signedIn={signedIn}
+                tv={role === "tv"}
               />
             ) : null}
             {screen.name === "where" ? (
@@ -594,7 +595,7 @@ export function FeedbackHost({ options, onClose }: HostProps) {
               <SentScreen answerable={screen.answerable} rejected={screen.rejected} dropped={screen.dropped} onMine={() => go({ name: "mine" })} onAnother={() => go({ name: "start" })} onClose={onClose} />
             ) : null}
             {screen.name === "mine" ? <MineScreen signedIn={signedIn} onOpen={(who) => go({ name: "thread", who })} onNew={() => go({ name: "start" })} /> : null}
-            {screen.name === "thread" ? <ThreadScreen who={screen.who} signedIn={signedIn} /> : null}
+            {screen.name === "thread" ? <ThreadScreen who={screen.who} signedIn={signedIn} tv={role === "tv"} /> : null}
             {confirming ? (
               <div className="fb-confirm" role="alertdialog" aria-modal="true" aria-labelledby="fb-confirm-title" data-testid="fb-confirm">
                 <div className="fb-confirm-box">

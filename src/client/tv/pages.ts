@@ -12,7 +12,7 @@ import { addressOf, type TitleOpening } from "../shared/titleAddress";
 import { WATCHING_AFTER, watchingRow } from "../shared/watching";
 import type { GridSection } from "./browseNav";
 
-export type FriendTab = "lists" | "ratings";
+export type FriendTab = "lists" | "ratings" | "watched";
 
 export type View =
   | { kind: "home" }
@@ -139,6 +139,7 @@ export interface PageData {
   child?: ChildGate | undefined;
   wanted?: ReadonlySet<LibrarySection> | null | undefined;
   watching?: readonly LibraryItem[] | undefined;
+  friendsActivity?: readonly Entry[] | undefined;
 }
 
 const ownTitle = (card: { key: string; url: string; id?: string; kind?: LibraryKind | undefined }, show?: boolean) => ({ id: card.id ?? card.key, url: card.url, ...(show !== undefined ? { kind: show ? "series" : "movie" } : card.kind ? { kind: card.kind } : {}) });
@@ -479,6 +480,9 @@ export function rowsOfPage(page: RowsPage, data: PageData): HomeRow[] {
   const places: CardPlaces | undefined = section ? { known: sectionsByLink(data.all), hosts: sectionsByHost(data.all), looked: data.looked } : undefined;
   const going = unfinished(data.progress).filter((card) => (child ? child.allows(ownTitle(card, isShowCard(card))) : !places || sectionOfCard(card, places) === section));
   if (going.length > 0) out.push({ id: "continue", layout: "continue", title: t("rows.continue"), entries: going.map(entryOfProgress) });
+  if (!section && !child && data.friendsActivity && data.friendsActivity.length > 0) {
+    out.push({ id: "friends-watching", layout: "wide", title: t("friends.watchingRow"), entries: [...data.friendsActivity] });
+  }
   const personal = child ? [] : (data.personal ?? []);
   const own = (row: PersonalRow): HomeRow => ({ id: row.why === "picks" ? PICKS_ROW : `${BECAUSE_ROW}${row.key}`, layout: "wide", title: titleOfPersonal(row), entries: row.items.map(entryOfItem) });
   if (!section) {

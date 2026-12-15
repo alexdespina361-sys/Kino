@@ -9,9 +9,19 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { buildApp } from "../app";
 import { MemoryPersistence } from "../accounts/persistence";
 import { AccountStore, SESSION_TTL_MS } from "../accounts/store";
+import { createNameBook } from "../library/names";
 import { AppReleases, readRelease } from "./appRelease";
 import { FcmSender, fcmFromEnv, serviceJwt, type FcmConfig, type PushMessage, type PushResult, type PushSender } from "./fcm";
-import { PushHub, QUIET_MS, UPDATE_TOPIC } from "./push";
+import {
+  LIVE_PUSH_MAX_PER_DAY,
+  LIVE_PUSH_TTL_S,
+  ONLINE_PUSH_COOLDOWN_MS,
+  PushHub,
+  QUIET_MS,
+  UPDATE_TOPIC,
+  WATCHING_PUSH_COOLDOWN_MS,
+  WATCHING_SAME_TITLE_COOLDOWN_MS,
+} from "./push";
 
 const cheap = { N: 1024, r: 8, p: 1 } as const;
 const clock = { now: 1_800_000_000_000 };
@@ -377,5 +387,198 @@ describe("the routes of the app", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("specific title notifications", () => {
+  it("formats single episodes, batches, new seasons, and films with cache-only localization and legacy fallback", async () => {
+    const sender = new KeptSender();
+    const store = await AccountStore.open({ persistence: new MemoryPersistence(), flushMs: 0, now: () => clock.now });
+    const fetches: string[] = [];
+    const names = createNameBook({
+      apiKey: "test",
+      now: () => clock.now,
+      fetch: (async (url: string) => {
+        fetches.push(String(url));
+        return new Response(JSON.stringify({ name: "Separare", original_name: "Severance" }), { status: 200 });
+      }) as typeof fetch,
+    });
+    await names.of("ro", ["tv-95"]);
+    expect(fetches).toHaveLength(1);
+
+    const hub = new PushHub(store, sender, undefined, names);
+    const account = store.createAccount("ana", "x");
+    if (!account.ok) throw new Error("account");
+    const ana = store.profilesOf(account.value.id)[0]!.id;
+    const phone = store.createSession(account.value.id, "remote", "Ana's phone");
+    expect(store.setPush(phone.session.id, "ana-phone-token-0000000000", ana)).toBe(true);
+
+    await hub.titleNotice(ana, [
+      { id: "tv-7", at: clock.now, what: "episode", title: "The Show", url: "https://filmpire.sc/watch/7?s=1&e=1", season: 2, episode: 5, read: false },
+      { id: "tv-8", at: clock.now, what: "episode", title: "Dark", url: "https://filmpire.sc/watch/8?s=1&e=1", season: 1, episode: 8, count: 3, read: false },
+    ]);
+    await hub.settled();
+    expect(sender.sent[0]).toMatchObject({
+      collapseKey: "title-tv-7",
+      data: { kind: "title", name: "The Show · S2 E5", title: "The Show", body: "New episode: Season 2, Episode 5", noticeId: "tv-7", friend: "title-tv-7", profile: ana },
+    });
+    expect(sender.sent[1]).toMatchObject({
+      collapseKey: "title-tv-8",
+      data: { kind: "title", name: "Dark · 3 new episodes", title: "Dark", body: "3 new episodes (up to S1 E8)", noticeId: "tv-8", friend: "title-tv-8", profile: ana },
+    });
+
+    store.sync(ana, { since: 0, settings: [{ key: "lang", at: clock.now, value: "ro" }] });
+    await hub.titleNotice(ana, [
+      { id: "tv-95", at: clock.now, what: "season", title: "Severance", url: "https://filmpire.sc/watch/95?s=1&e=1", season: 2, read: false },
+      { id: "movie-603", at: clock.now, what: "film", title: "The Matrix Resurrections", url: "https://filmpire.sc/watch/603", like: "The Matrix", read: false },
+    ]);
+    expect(fetches, "names are read from cache without network calls").toHaveLength(1);
+    expect(sender.sent[2]!.data).toMatchObject({
+      kind: "title",
+      name: "Separare · S2",
+      title: "Separare",
+      body: "Sezon nou disponibil: Sezonul 2",
+      noticeId: "tv-95",
+    });
+    expect(sender.sent[3]!.data).toMatchObject({
+      kind: "title",
+      name: "The Matrix Resurrections",
+      title: "The Matrix Resurrections",
+      body: "Film nou în seria The Matrix",
+      noticeId: "movie-603",
+    });
+
+    await hub.titleNotice(ana);
+    expect(sender.sent.at(-1)).toMatchObject({ collapseKey: "title", data: { kind: "title", name: "", friend: "", profile: ana } });
+  });
+});
+
+describe("friend online and watching live notifications", () => {
+  const enableLive = (store: AccountStore, ...ids: string[]) => {
+    for (const id of ids) {
+      store.sync(id, {
+        since: 0,
+        settings: [
+          { key: "friends", at: clock.now, value: true },
+          { key: "friendsGive", at: clock.now, value: true },
+        ],
+      });
+    }
+  };
+
+  it("notifies when a friend comes online with a cooldown, and respects settings and mute", async () => {
+    const sender = new KeptSender();
+    const { store, hub, ana, sam } = await friends(sender);
+    enableLive(store, ana, sam);
+    const samName = store.profileCard(sam)!.name;
+
+    store.notifyOnline(sam);
+    await hub.settled();
+    expect(sender.sent).toEqual([
+      {
+        token: "ana-phone-token-0000000000",
+        data: { kind: "online", name: samName, title: samName, body: `${samName} is online`, friend: `${sam}:live`, profile: ana },
+        collapseKey: `live-${sam}`,
+        ttlSeconds: LIVE_PUSH_TTL_S,
+      },
+    ]);
+
+    clock.now += 10 * 60_000;
+    store.notifyOnline(sam);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(1);
+
+    clock.now += ONLINE_PUSH_COOLDOWN_MS;
+    store.notifyOnline(sam);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(2);
+
+    store.chats.mute(ana, sam, true);
+    clock.now += ONLINE_PUSH_COOLDOWN_MS;
+    store.notifyOnline(sam);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(2);
+    store.chats.mute(ana, sam, false);
+
+    store.sync(ana, { since: 0, settings: [{ key: "friendsLivePush", at: clock.now, value: false }] });
+    clock.now += ONLINE_PUSH_COOLDOWN_MS;
+    store.notifyOnline(sam);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(2);
+    store.sync(ana, { since: 0, settings: [{ key: "friendsLivePush", at: clock.now, value: true }] });
+
+    store.sync(sam, { since: 0, settings: [{ key: "friendsPresence", at: clock.now, value: false }] });
+    clock.now += ONLINE_PUSH_COOLDOWN_MS;
+    store.notifyOnline(sam);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(2);
+  });
+
+  it("ignores quick previews, avoids spamming across 50 shows or repeating one title, and enforces the daily budget", async () => {
+    clock.now = Date.parse("2026-11-10T01:00:00Z");
+    const sender = new KeptSender();
+    const { store, hub, ana, sam } = await friends(sender);
+    enableLive(store, ana, sam);
+    const samName = store.profileCard(sam)!.name;
+    const play = (id: number, position: number, extra: Record<string, unknown> = {}) => {
+      clock.now += 1000;
+      store.sync(sam, {
+        since: 0,
+        progress: [{ key: `url:https://filmpire.sc/watch/${id}`, at: clock.now, title: `Title ${id}`, url: `https://filmpire.sc/watch/${id}`, position, duration: 3600, ...extra }],
+      });
+    };
+
+    play(1, 60);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(0);
+
+    play(1, 200, { season: 2, episode: 5 });
+    await hub.settled();
+    expect(sender.sent).toHaveLength(1);
+    expect(sender.sent[0]).toMatchObject({
+      collapseKey: `live-${sam}`,
+      ttlSeconds: LIVE_PUSH_TTL_S,
+      data: { kind: "watching", name: samName, title: samName, body: "Watching Title 1 · S2 E5", friend: `${sam}:live`, profile: ana },
+    });
+
+    // Surfing 50 different titles within cooldown produces zero extra pushes.
+    for (let id = 2; id <= 51; id++) {
+      clock.now += 1000;
+      play(id, 200);
+    }
+    await hub.settled();
+    expect(sender.sent).toHaveLength(1);
+
+    // After per-friend watching cooldown, re-syncing the SAME title is still suppressed until same-title cooldown passes.
+    clock.now += WATCHING_PUSH_COOLDOWN_MS;
+    play(1, 210, { season: 2, episode: 6 });
+    await hub.settled();
+    expect(sender.sent).toHaveLength(1);
+
+    // Another title is allowed once per-friend cooldown has passed.
+    play(99, 200);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(2);
+    expect(sender.sent[1]!.data.body).toBe("Watching Title 99");
+
+    // Same title is allowed again after WATCHING_SAME_TITLE_COOLDOWN_MS.
+    clock.now += WATCHING_SAME_TITLE_COOLDOWN_MS;
+    play(1, 220, { season: 2, episode: 7 });
+    await hub.settled();
+    expect(sender.sent).toHaveLength(3);
+
+    // Daily budget caps total live alerts across all friends at LIVE_PUSH_MAX_PER_DAY.
+    for (let i = 0; i < 20; i++) {
+      clock.now += WATCHING_PUSH_COOLDOWN_MS;
+      play(200 + i, 200);
+    }
+    await hub.settled();
+    expect(sender.sent).toHaveLength(LIVE_PUSH_MAX_PER_DAY);
+
+    // Advancing to the next UTC day resets the daily budget.
+    clock.now += 24 * 60 * 60_000;
+    play(500, 200);
+    await hub.settled();
+    expect(sender.sent).toHaveLength(LIVE_PUSH_MAX_PER_DAY + 1);
   });
 });

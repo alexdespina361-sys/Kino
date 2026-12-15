@@ -1,5 +1,5 @@
 import { Fragment, memo, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FocusEvent, type MouseEvent, type ReactNode, type RefObject, useCallback } from "react";
-import { canAskTogether, DEFAULT_LIST, forChildren, friendChoices, isWanted, LibraryItemsSchema, LibrarySchema, listKey, listOf, MAX_LISTS, ratingsShown, savedKeys, sectionOf, tagLabel, titleLink, wantedSections, type Library, type LibraryItem, type ListInfo, type PlayHint, type Person } from "../../shared";
+import { canAskTogether, DEFAULT_LIST, forChildren, friendChoices, isNameLanguage, isWanted, LibraryItemsSchema, LibrarySchema, listKey, listOf, MAX_LISTS, ratingsShown, savedKeys, sectionOf, tagLabel, titleLink, wantedSections, type Library, type LibraryItem, type ListInfo, type PlayHint, type Person } from "../../shared";
 import { useAccount } from "../account/AccountProvider";
 import { Avatar } from "../account/Avatar";
 import { hintOf, listEntryOf, listName } from "../account/cards";
@@ -13,7 +13,7 @@ import { useScores } from "../account/ratings";
 import { profileStore, useProfileData } from "../account/store";
 import { GetTheAppStrip } from "../app/GetTheApp";
 import { waitingFrom } from "../chat/notices";
-import { nameOf, recommendationOf, presenceInChat } from "../friends/entries";
+import { entryOfActivity, nameOf, recommendationOf, presenceInChat } from "../friends/entries";
 import { useFriends } from "../friends/FriendsProvider";
 import { useBell } from "../friends/useBell";
 import { friendGrid, friendRows, friendsSummary } from "../friends/pages";
@@ -32,7 +32,7 @@ import { useWatching } from "../shared/watching";
 import { personalSlots } from "../shared/taste";
 import { ScoreBadge } from "../shared/ScoreBadge";
 import { AboutFacts, AboutPeople } from "../shared/AboutFacts";
-import { shownTitle, useShown } from "../shared/names";
+import { extraNamesIn, shownTitle, useShown } from "../shared/names";
 import { aboutRows, useAbout } from "../shared/about";
 import { takeStrayAddress } from "../shared/strayAddress";
 import { ownTitles, useChildGate } from "../shared/childGate";
@@ -524,7 +524,7 @@ function underMiddle(root: ParentNode, from: Element | null, row: number, length
   return under?.col ?? null;
 }
 
-const FRIEND_TABS = ["lists", "ratings"] as const;
+const FRIEND_TABS = ["lists", "ratings", "watched"] as const;
 const friendChip = (tab: FriendTab | undefined): number => 1 + Math.max(0, FRIEND_TABS.indexOf(tab ?? "lists"));
 
 const SECTION_CHIPS = [
@@ -705,11 +705,19 @@ export function TvBrowse({ onPlay, onSignIn, onSettings, onConnect, onParty, onJ
   const childGate = useChildGate(childEntries, everyRow, child);
   const shownRatings = useMemo(() => (childGate ? ratings.filter((rating) => childGate.allows({ id: rating.key, url: rating.url, kind: rating.kind })) : ratings), [childGate, ratings]);
   const shownProgress = useMemo(() => (childGate ? progress.filter((card) => childGate.allows({ id: card.key, url: card.url })) : progress), [childGate, progress]);
+  const friendsActivity = useMemo(() => {
+    if (!friends.on || !friends.state || child) return undefined;
+    const now = Date.now();
+    const list = friends.state.activity
+      .filter((item) => friends.state!.friends.some((each) => each.id === item.friend))
+      .map((item) => entryOfActivity(item, nameOf(friends.state!.friends, item.friend), now));
+    return list.length > 0 ? list : undefined;
+  }, [friends.on, friends.state, child]);
   const ratingsPage = view.kind === "ratings";
   useRatingSections(shownRatings, everyRow, ratingsPage && ratingsOn);
   const data = useMemo<PageData>(
-    () => ({ rows: pageLibraryRows, all: everyRow, progress, lists, list, ratings: ratingsOn ? shownRatings : [], personal, looked, child: childGate, wanted, watching }),
-    [pageLibraryRows, everyRow, progress, lists, list, shownRatings, ratingsOn, personal, looked, childGate, wanted, watching],
+    () => ({ rows: pageLibraryRows, all: everyRow, progress, lists, list, ratings: ratingsOn ? shownRatings : [], personal, looked, child: childGate, wanted, watching, friendsActivity }),
+    [pageLibraryRows, everyRow, progress, lists, list, shownRatings, ratingsOn, personal, looked, childGate, wanted, watching, friendsActivity],
   );
 
   const rowsPage = hasRows(view);
@@ -1145,31 +1153,34 @@ export function TvBrowse({ onPlay, onSignIn, onSettings, onConnect, onParty, onJ
   useEffect(() => {
     if (view.kind !== "search") return;
     const text = query.trim();
-    if (text === remembered.resultsFor) return setSearching(false);
+    const searchLang = isNameLanguage(language) ? language : undefined;
+    const searchKey = `${searchLang ?? ""}|${text}`;
+    if (searchKey === remembered.resultsFor) return setSearching(false);
     if (!text) {
       remembered.resultsFor = "";
       setResults(NO_ANSWERS);
       return setSearching(false);
     }
-    const local = matchLocal(feed.index, rows, text);
-    setResults((before) => (text.length < 2 ? local : mergeAnswers(local, keepMatching(before, text), text)));
+    const extraNames = extraNamesIn(language);
+    const local = matchLocal(feed.index, rows, text, extraNames);
+    setResults((before) => (text.length < 2 ? local : mergeAnswers(local, keepMatching(before, text, extraNames), text, extraNames)));
     if (text.length < 2) {
-      remembered.resultsFor = text;
+      remembered.resultsFor = searchKey;
       return setSearching(false);
     }
     setSearching(true);
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       Promise.resolve()
-        .then(() => fetch(`/api/library/search?q=${encodeURIComponent(text)}`, { signal: controller.signal }))
+        .then(() => fetch(`/api/library/search?q=${encodeURIComponent(text)}${searchLang ? `&lang=${searchLang}` : ""}`, { signal: controller.signal }))
         .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`search answered ${res.status}`))))
         .then((answer: unknown) => {
           const parsed = LibraryItemsSchema.parse(answer);
           feed.learn(parsed.items);
-          const merged = mergeAnswers(local, { items: parsed.items, exact: parsed.exact ?? parsed.items.length }, text);
+          const merged = mergeAnswers(local, { items: parsed.items, exact: parsed.exact ?? parsed.items.length }, text, extraNames);
           setResults(merged);
           remembered.results = merged;
-          remembered.resultsFor = text;
+          remembered.resultsFor = searchKey;
           setFailedFor(null);
           setSearching(false);
         })
@@ -1183,7 +1194,7 @@ export function TvBrowse({ onPlay, onSignIn, onSettings, onConnect, onParty, onJ
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, view.kind, rows, searchTry]);
+  }, [query, view.kind, rows, searchTry, language]);
 
   useEffect(() => {
     if (failedFor === null || view.kind !== "search") return;
@@ -1797,7 +1808,7 @@ export function TvBrowse({ onPlay, onSignIn, onSettings, onConnect, onParty, onJ
               onClick={() => selectTab(friend.id, value)}
               onFocus={() => (remembered.focus[viewKey(view)] = { zone: "chips", row: 0, col: 1 + index })}
             >
-              {t(value === "lists" ? "friends.tabLists" : "friends.tabRatings")}
+              {t(value === "lists" ? "friends.tabLists" : value === "ratings" ? "friends.tabRatings" : "friends.tabWatched")}
             </button>
           ))}
           </span>

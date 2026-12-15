@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { isNameLanguage, nameIdOf, NAMES_AT_ONCE, NamesAnswerSchema, type LocalName, type NameLanguage } from "../../shared";
+import { isNameLanguage, nameIdOf, NAMES_AT_ONCE, NamesAnswerSchema, type ExtraNames, type LocalName, type NameLanguage } from "../../shared";
 import { getLanguage, useLanguage } from "../i18n";
 import { readStorage, writeStorage } from "./format";
 
@@ -117,6 +117,14 @@ export function shownIn(item: Named, lang: string): { title: string; description
   const book = bookOf(lang);
   const said = book.said.get(id);
   return { title: (said ? said.title : book.device.get(id)) || item.title, description: said?.description || item.description };
+}
+
+export function extraNamesIn(lang: string): ExtraNames | undefined {
+  if (!isNameLanguage(lang)) return undefined;
+  return (item) => {
+    const shown = shownIn(item, lang).title;
+    return shown && shown !== item.title ? [shown] : [];
+  };
 }
 
 export const shownTitle = (item: Named): string => shownIn(item, getLanguage()).title;

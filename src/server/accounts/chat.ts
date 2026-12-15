@@ -299,6 +299,10 @@ export class ChatBook {
     return { ok: true, value: muted };
   }
 
+  isMuted(me: string, friend: string): boolean {
+    return this.find(me, friend)?.muted.includes(me) ?? false;
+  }
+
   lastLines(me: string, friend: string, count = CHAT_REPORT_LINES): ChatOutcome<{ rev: number; lines: ChatLine[] }> {
     const read = this.read(me, friend);
     if (!read.ok) return read;

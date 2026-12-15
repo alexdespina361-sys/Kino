@@ -257,4 +257,27 @@ describe("subtitle quality scoring and ranking", () => {
       expect(finalSubtitles([])).toBeUndefined();
     });
   });
+
+  it("rejects mismatched episodes, foreign-tagged English files, wrong UK/US editions, penalizes PAL 25fps, and labels unnamed OpenSubtitles tracks", async () => {
+    const fakeFetch = (async () =>
+      Response.json({
+        subtitles: [
+          { id: "1", lang: "eng", subtitleFileName: "The.Office.S01E02.WEB-DL.srt", url: "https://subs.example/wrong-ep.srt" },
+          { id: "2", lang: "eng", subtitleFileName: "The.Office.S01E01-heb.srt", url: "https://subs.example/heb.srt" },
+          { id: "3", lang: "eng", subtitleFileName: "The.Office.UK.S01E01.WEB-DL.srt", url: "https://subs.example/uk.srt" },
+          { id: "4", lang: "eng", subtitleFileName: "The.Office.S01E01.WEB-DL.PAL.srt", fpsMilli: 25000, url: "https://subs.example/pal.srt" },
+          { id: "5", lang: "eng", subtitleFileName: "The.Office.S01E01.WEB-DL.24fps.srt", fpsMilli: 23976, url: "https://subs.example/ntsc.srt" },
+          { id: "6", lang: "eng", url: "https://subs.example/unnamed.srt" },
+          { id: "7", lang: "ron", subtitleFileName: "The.Office.UK.S01E01.PAL.srt", url: "https://subs.example/uk-ro.srt" },
+        ],
+      })) as typeof fetch;
+
+    const subs = await listedSubtitles(fakeFetch, "tt0386676", 1, 1, "The Office");
+    expect(subs.map((s) => s.url)).toEqual([
+      `/api/proxy?url=${encodeURIComponent("https://subs.example/ntsc.srt")}&format=vtt`,
+      `/api/proxy?url=${encodeURIComponent("https://subs.example/pal.srt")}&format=vtt`,
+      `/api/proxy?url=${encodeURIComponent("https://subs.example/unnamed.srt")}&format=vtt`,
+    ]);
+    expect(subs[2]?.label).toBe("English (3) · OpenSubtitles");
+  });
 });

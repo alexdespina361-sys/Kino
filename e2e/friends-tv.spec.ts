@@ -1389,7 +1389,7 @@ test.describe("everything of friends fits the screen", () => {
 
       await tile(page, bob.name).click();
       await expect(tile(page, "Alpha Film")).toBeVisible();
-      for (const id of ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-together", "friend-plan", "friend-remove"]) {
+      for (const id of ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-tab-watched", "friend-together", "friend-plan", "friend-remove"]) {
         await page.getByTestId(id).focus();
         await expect
           .poll(async () => {
@@ -1469,7 +1469,7 @@ test.describe("everything of friends fits the screen", () => {
       expect(line.x + line.width, "the line to the right").toBeLessThanOrEqual(screen.width + 0.5);
       expect(line.y + line.height, "the line to the bottom").toBeLessThanOrEqual(screen.height + 0.5);
       if (wide) expect(await outsideTheScreen(page, "tv-browse"), "the page of a friend").toEqual([]);
-      for (const id of ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-together", "friend-plan", "friend-remove"]) {
+      for (const id of ["tv-friend-back", "friend-tab-lists", "friend-tab-ratings", "friend-tab-watched", "friend-together", "friend-plan", "friend-remove"]) {
         await page.getByTestId(id).focus();
         await expect
           .poll(async () => {
