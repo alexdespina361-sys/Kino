@@ -13,7 +13,7 @@ export interface RomanianSubtitle {
   id: string;
   label: string;
   vtt: string;
-  source: "subs.ro" | "subtitrari-noi" | "titrari.ro" | "opensubtitles";
+  source: "subs.ro" | "subtitrari-noi" | "regielive" | "titrari.ro" | "opensubtitles";
   release?: string;
 }
 
@@ -213,15 +213,41 @@ export const isEnglishFile = (name: string): boolean => {
 };
 
 export function matchesEpisode(fileName: string, season: number, episode: number): boolean {
-  const base = fileName.toLowerCase();
-  const sep = "[\\s._-]*";
-  const patterns = [
-    new RegExp(`\\bs0*${season}e0*${episode}\\b`, "i"),
-    new RegExp(`\\b${season}x0*${episode}\\b`, "i"),
-    new RegExp(`\\bs(?:eason)?${sep}0*${season}\\b[\\s\\S]*?\\be(?:pisode)?${sep}0*${episode}\\b`, "i"),
-    new RegExp(`\\bep(?:isode)?${sep}0*${episode}\\b`, "i"),
-  ];
-  return patterns.some((p) => p.test(base));
+  const base = (fileName.split("/").pop() ?? fileName).toLowerCase();
+  const sePairs = [...base.matchAll(/\bs0*(\d{1,2})\s*[.\-_]?\s*e0*(\d{1,3})\b|\b0*(\d{1,2})\s*x\s*0*(\d{1,3})\b/gi)];
+  if (sePairs.length > 0) {
+    return sePairs.some((m) => Number(m[1] ?? m[3]) === season && Number(m[2] ?? m[4]) === episode);
+  }
+  const seasonMarkers = [...base.matchAll(/(?:^|[^a-z0-9])(?:season|sezonul|sezon|s)[\s._-]*0*(\d{1,2})(?=[^a-z0-9]|$)/gi)].map((m) => Number(m[1]));
+  if (seasonMarkers.length > 0 && !seasonMarkers.includes(season)) {
+    return false;
+  }
+  if (seasonMarkers.includes(season)) {
+    return new RegExp(`(?:^|[^a-z0-9])(?:episodul|episod|episode|ep|e)[\\s._-]*0*${episode}(?!\\d)`, "i").test(base);
+  }
+  return new RegExp(`(?:^|[^a-z0-9])(?:episodul|episod|episode|ep|e)[\\s._-]*0*${episode}(?!\\d)`, "i").test(base);
+}
+
+function isArchiveMagic(buf: Buffer): boolean {
+  if (buf.length < 4) return false;
+  const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
+  const isRar = buf[0] === 0x52 && buf[1] === 0x61 && buf[2] === 0x72 && buf[3] === 0x21;
+  return isZip || isRar;
+}
+
+function matchesSubsRoSeason(slug: string, season?: number): boolean {
+  if (!season) return true;
+  const rangeMatch = slug.match(/sezon(?:ul|ele)?[-_\s]+(\d+)[-_\s]+(\d+)(?!\d)/i);
+  if (rangeMatch) {
+    const startS = Number(rangeMatch[1]);
+    const endS = Number(rangeMatch[2]);
+    return season >= startS && season <= endS;
+  }
+  const singleMatch = slug.match(/sezon(?:ul)?[-_\s]+(\d+)(?!\d)/i);
+  if (singleMatch) {
+    return Number(singleMatch[1]) === season;
+  }
+  return !slug.includes("sezon");
 }
 
 export class RomanianSubtitleManager {
@@ -317,15 +343,15 @@ export class RomanianSubtitleManager {
     };
     const quietly = (found: Promise<RomanianSubtitle[]>): Promise<RomanianSubtitle[]> => found.catch(() => []);
 
-    const [subsRoSubs, subtNoiSubs, titrariSubs, osSubs] = await Promise.all([
+    const [subsRoSubs, subtNoiSubs, regieSubs, osSubs] = await Promise.all([
       quietly(this.fetchFromSubsRo(params)),
       quietly(this.fetchFromSubtitrariNoi(params)),
-      params.imdbId ? quietly(this.fetchFromTitrariRo(params)) : Promise.resolve([]),
+      params.title ? quietly(this.fetchFromRegieLive(params)) : Promise.resolve([]),
       params.imdbId ? quietly(this.fetchFromOpenSubtitles(params)) : Promise.resolve([]),
     ]);
     for (const s of subsRoSubs) addSub(s);
     for (const s of subtNoiSubs) addSub(s);
-    for (const s of titrariSubs) addSub(s);
+    for (const s of regieSubs) addSub(s);
     for (const s of osSubs) addSub(s);
 
     if (false) {
@@ -341,47 +367,89 @@ export class RomanianSubtitleManager {
     const season = params.season ? Number(params.season) : undefined;
     const episode = params.episode ? Number(params.episode) : undefined;
 
-    const pageRes = await this.get("https://subs.ro/cautare", {
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
-      signal: AbortSignal.timeout(6_000),
-    });
-    if (!pageRes.ok) return list;
-    const pageHtml = (await pageText(pageRes)) ?? "";
-    const antispamMatch = pageHtml.match(/name="antispam"\s+value="([^"]+)"/);
-    if (!antispamMatch) return list;
-    const cookies = pageRes.headers.get("set-cookie") || "";
+    let matches: Array<[string, string, string]> = [];
 
-    const form = new URLSearchParams();
-    form.set("antispam", antispamMatch[1]!);
-    form.set("type", "subtitrari");
-    if (imdbId) form.set("external_id", imdbId);
-    if (params.title) form.set("titlu-film", params.title);
-    form.set("limba", "ro");
+    if (imdbId) {
+      try {
+        const directRes = await this.get(`https://subs.ro/subtitrari/imdbid/${encodeURIComponent(imdbId.replace(/^tt/i, ""))}`, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            Referer: "https://subs.ro/",
+          },
+          signal: AbortSignal.timeout(3_500),
+        });
+        if (directRes.ok) {
+          const directHtml = (await pageText(directRes)) ?? "";
+          const seenIds = new Set<string>();
+          for (const m of directHtml.matchAll(/href="(?:https:\/\/subs\.ro)?\/subtitrare\/descarca\/([^\/"]+)\/(\d+)"/g)) {
+            const slug = m[1]!;
+            const id = m[2]!;
+            if (!seenIds.has(id)) {
+              seenIds.add(id);
+              matches.push([m[0], slug, id]);
+            }
+          }
+          for (const m of directHtml.matchAll(/href="(?:https:\/\/subs\.ro)?\/subtitrare\/([^\/"]+)\/(\d+)"/g)) {
+            const slug = m[1]!;
+            const id = m[2]!;
+            if (slug !== "descarca" && !seenIds.has(id)) {
+              seenIds.add(id);
+              matches.push([m[0], slug, id]);
+            }
+          }
+        }
+      } catch {
+        // Fall through to legacy antispam ajax search
+      }
+    }
 
-    const searchRes = await this.get("https://subs.ro/ajax/search", {
-      method: "POST",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Requested-With": "XMLHttpRequest",
-        Referer: "https://subs.ro/cautare",
-        Cookie: cookies,
-      },
-      body: form.toString(),
-      signal: AbortSignal.timeout(3_000),
-    });
-    if (!searchRes.ok) return list;
-    const text = (await pageText(searchRes)) ?? "";
+    if (matches.length === 0) {
+      const pageRes = await this.get("https://subs.ro/cautare", {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!pageRes.ok) return list;
+      const pageHtml = (await pageText(pageRes)) ?? "";
+      const antispamMatch = pageHtml.match(/name="antispam"\s+value="([^"]+)"/);
+      if (!antispamMatch) return list;
+      const cookies = pageRes.headers.get("set-cookie") || "";
 
-    const matches = [...text.matchAll(/href="https:\/\/subs\.ro\/subtitrare\/([^\/]+)\/(\d+)"/g)];
+      const form = new URLSearchParams();
+      form.set("antispam", antispamMatch[1]!);
+      form.set("type", "subtitrari");
+      if (imdbId) form.set("external_id", imdbId);
+      if (params.title) form.set("titlu-film", params.title);
+      form.set("limba", "ro");
+
+      const searchRes = await this.get("https://subs.ro/ajax/search", {
+        method: "POST",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Requested-With": "XMLHttpRequest",
+          Referer: "https://subs.ro/cautare",
+          Cookie: cookies,
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!searchRes.ok) return list;
+      const text = (await pageText(searchRes)) ?? "";
+
+      matches = [...text.matchAll(/href="https:\/\/subs\.ro\/subtitrare\/([^\/]+)\/(\d+)"/g)].map(
+        (m) => [m[0], m[1]!, m[2]!] as [string, string, string],
+      );
+    }
+
     const year = params.year ? Number(params.year) : NaN;
     const targetYear = Number.isFinite(year) ? year : undefined;
     const targets = params.title ? [wordsOf(params.title), wordsOf(params.title.replace(/['’`]/g, " "))] : [];
 
     const filteredMatches = matches.filter((m) => {
+      const slug = m[1]!;
+      if (season && !matchesSubsRoSeason(slug, season)) return false;
       if (imdbId) return true;
       if (targets.length === 0 || targets[0]!.length === 0) return true;
-      const slug = m[1]!;
       const yMatch = slug.match(/-(\d{4})$/);
       const slugYear = yMatch ? Number(yMatch[1]) : undefined;
       if (targetYear && slugYear && Math.abs(slugYear - targetYear) > 1) return false;
@@ -394,13 +462,14 @@ export class RomanianSubtitleManager {
         return (from(0) && (after === undefined || /^(sezon|sezonul|season|seria|s\d+)$/.test(after))) || atEnd;
       });
     });
-    const chosenMatches = (filteredMatches.length > 0 ? filteredMatches : (imdbId ? matches : [])).slice(0, 3);
+    const seasonScoped = season ? matches.filter((m) => matchesSubsRoSeason(m[1]!, season)) : matches;
+    const chosenMatches = (filteredMatches.length > 0 ? filteredMatches : (imdbId ? seasonScoped : [])).slice(0, 3);
 
     const archives = await Promise.all(
       chosenMatches.map(async (m): Promise<RomanianSubtitle[]> => {
         const slug = m[1]!;
         const id = m[2]!;
-        if (season && slug.includes("sezon") && !slug.includes(`sezonul-${season}`) && !slug.includes(`sezon-${season}`)) return [];
+        if (season && !matchesSubsRoSeason(slug, season)) return [];
         try {
           const dlUrl = `https://subs.ro/subtitrare/descarca/${slug}/${id}`;
           const dlRes = await this.get(dlUrl, {
@@ -412,15 +481,19 @@ export class RomanianSubtitleManager {
           });
           if (!dlRes.ok) return [];
           const buf = await readCapped(dlRes, MAX_ARCHIVE_BYTES);
-          if (!buf) return [];
+          if (!buf || !isArchiveMagic(buf)) return [];
           const found: RomanianSubtitle[] = [];
-          for (const item of extractSrtFromZip(buf)) {
+          const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
+          const items = isZip
+            ? extractSrtFromZip(buf).map((i) => ({ name: i.name, text: i.content }))
+            : await extractSubtitlesFromArchive(buf);
+          for (const item of items) {
             if (season && episode && !matchesEpisode(item.name, season, episode)) continue;
-            const baseName = item.name.split("/").pop()?.replace(/\.srt$/i, "") || item.name;
+            const baseName = item.name.split("/").pop()?.replace(/\.(srt|vtt)$/i, "") || item.name;
             found.push({
               id: `subsro_${id}_${found.length + 1}`,
               label: `Romanian (Subs.ro) · ${baseName}`.slice(0, 100),
-              vtt: srtToVtt(item.content),
+              vtt: srtToVtt(item.text),
               source: "subs.ro",
               release: baseName,
             });
@@ -465,14 +538,31 @@ export class RomanianSubtitleManager {
     if (!res.ok) return list;
     const html = (await pageText(res)) ?? "";
 
-    const entryMatches = [...html.matchAll(/<a[^>]*href='[^']*id=(\d+)'[^>]*>([^<]+)<\/a>(?:(?!href='[^']*id=\d)[\s\S])*?href="(?:\d+-)?(https:\/\/subtitrari-noi\.ro\/Arhive\/[^"]+\.zip)"/g)];
+    const cardSlices = [...html.matchAll(/<a[^>]*href=['"][^'"]*id=(\d+)['"][^>]*>([^<]+)<\/a>([\s\S]*?)(?=<a[^>]*href=['"][^'"]*id=\d+|$)/g)];
     const targetYear = params.year ? Number(params.year) : undefined;
     const targetNorm = params.title ? wordsOf(params.title).join("") : "";
+    const targetImdb = params.imdbId ? (params.imdbId.startsWith("tt") ? params.imdbId.toLowerCase() : `tt${params.imdbId.toLowerCase()}`) : undefined;
+    const hasImdbLinks = Boolean(targetImdb && cardSlices.some((em) => /imdb\.com\/title\/tt\d+/i.test(em[3] ?? "")));
 
     const validZips: string[] = [];
-    for (const em of entryMatches) {
+    for (const em of cardSlices) {
       const entryTitle = em[2]!.trim();
-      const zipUrl = em[3]!;
+      const cardBody = em[3] ?? "";
+      const zipMatch = cardBody.match(/href="(?:\d+-)?((?:https?:\/\/(?:www\.)?subtitrari-noi\.ro)?\/Arhive\/[^"]+\.zip)"/);
+      if (!zipMatch?.[1]) continue;
+      const rawZip = zipMatch[1];
+      const zipUrl = rawZip.startsWith("http") ? rawZip : new URL(rawZip, "https://www.subtitrari-noi.ro/").href;
+
+      const cardImdb = cardBody.match(/imdb\.com\/title\/(tt\d+)/i)?.[1]?.toLowerCase();
+      if (hasImdbLinks) {
+        if (cardImdb && cardImdb === targetImdb) {
+          validZips.push(zipUrl);
+          if (validZips.length >= 2) break;
+          continue;
+        }
+        if (cardImdb && cardImdb !== targetImdb) continue;
+      }
+
       const yMatch = entryTitle.match(/\((\d{4})\)/);
       const entryYear = yMatch ? Number(yMatch[1]) : undefined;
       const cleanTitle = wordsOf(entryTitle.replace(/\(\d{4}\)/, "")).join("");
@@ -485,7 +575,11 @@ export class RomanianSubtitleManager {
 
     const chosenZips = validZips.length > 0
       ? validZips
-      : (params.imdbId ? [...html.matchAll(/href="(?:\d+-)?(https:\/\/subtitrari-noi\.ro\/Arhive\/[^"]+\.zip)"/g)].slice(0, 2).map((m) => m[1]!) : []);
+      : (cardSlices.length === 0 && !/<div\b/i.test(html)
+          ? [...html.matchAll(/href="(?:\d+-)?((?:https?:\/\/(?:www\.)?subtitrari-noi\.ro)?\/Arhive\/[^"]+\.zip)"/g)]
+              .slice(0, 2)
+              .map((m) => (m[1]!.startsWith("http") ? m[1]! : new URL(m[1]!, "https://www.subtitrari-noi.ro/").href))
+          : []);
 
     const archives = await Promise.all(
       chosenZips.map(async (zipUrl, n): Promise<RomanianSubtitle[]> => {
@@ -499,15 +593,19 @@ export class RomanianSubtitleManager {
           });
           if (!dlRes.ok) return [];
           const buf = await readCapped(dlRes, MAX_ARCHIVE_BYTES);
-          if (!buf) return [];
+          if (!buf || !isArchiveMagic(buf)) return [];
           const found: RomanianSubtitle[] = [];
-          for (const item of extractSrtFromZip(buf)) {
+          const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
+          const items = isZip
+            ? extractSrtFromZip(buf).map((i) => ({ name: i.name, text: i.content }))
+            : await extractSubtitlesFromArchive(buf);
+          for (const item of items) {
             if (season && episode && !matchesEpisode(item.name, season, episode)) continue;
-            const baseName = item.name.split("/").pop()?.replace(/\.srt$/i, "") || item.name;
+            const baseName = item.name.split("/").pop()?.replace(/\.(srt|vtt)$/i, "") || item.name;
             found.push({
               id: `subtnoi_${n + 1}_${found.length + 1}_${Math.random().toString(36).slice(2, 6)}`,
               label: `Romanian (Retail / Subtitrari-Noi) · ${baseName}`.slice(0, 100),
-              vtt: srtToVtt(item.content),
+              vtt: srtToVtt(item.text),
               source: "subtitrari-noi",
               release: baseName,
             });
@@ -522,41 +620,106 @@ export class RomanianSubtitleManager {
     return list;
   }
 
-  private async fetchFromTitrariRo(params: SubtitleSearchParams): Promise<RomanianSubtitle[]> {
+  private async fetchFromRegieLive(params: SubtitleSearchParams): Promise<RomanianSubtitle[]> {
     const list: RomanianSubtitle[] = [];
-    const imdbId = params.imdbId ? params.imdbId.replace(/^tt/, "") : undefined;
-    if (!imdbId) return list;
+    if (!params.title) return list;
 
     const season = params.season ? Number(params.season) : undefined;
     const episode = params.episode ? Number(params.episode) : undefined;
+    const targetYear = params.year ? Number(params.year) : undefined;
+    const titleWords = wordsOf(params.title);
+    if (titleWords.length === 0) return list;
+    const titleSlug = titleWords.join("-");
 
-    const searchUrl = `https://www.titrari.ro/index.php?page=cautamainaltaparte&z8=1&z5=${encodeURIComponent(imdbId)}`;
+    const searchUrl = `https://subtitrari.regielive.ro/cauta.html?s=${encodeURIComponent(params.title)}`;
     const res = await this.get(searchUrl, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        Referer: "https://www.titrari.ro/",
+        Referer: "https://subtitrari.regielive.ro/",
       },
       signal: AbortSignal.timeout(3_500),
     });
     if (!res.ok) return list;
     const html = (await pageText(res)) ?? "";
-    const downloadMatches = [...html.matchAll(/href=get\.php\?id=(\d+)/gi)];
-    if (downloadMatches.length === 0) return list;
 
-    const chosenIds = downloadMatches.slice(0, 3).map((m) => m[1]!);
-    const downloads = await Promise.all(
-      chosenIds.map(async (subId, n): Promise<RomanianSubtitle[]> => {
+    const rankedPages: Array<{ url: string; priority: number }> = [];
+    const seenPages = new Set<string>();
+    const yearSuffixRegex = new RegExp(`^${titleSlug}-(\\d{4})$`);
+
+    for (const m of html.matchAll(/href=['"]((?:https?:\/\/subtitrari\.regielive\.ro)?\/([a-z0-9-]+)-(\d+)\/?)['"]/gi)) {
+      const rawUrl = m[1]!;
+      const candSlug = m[2]!.toLowerCase();
+      let priority = -1;
+      if (candSlug === titleSlug) {
+        priority = 0;
+      } else if (season && (candSlug === `${titleSlug}-sezonul-${season}` || candSlug === `${titleSlug}-sezon-${season}` || candSlug === `${titleSlug}-season-${season}` || candSlug === `${titleSlug}-sezonul-${String(season).padStart(2, "0")}`)) {
+        priority = 0;
+      } else {
+        const yMatch = candSlug.match(yearSuffixRegex);
+        if (yMatch) {
+          const candYear = Number(yMatch[1]);
+          if (targetYear && Math.abs(candYear - targetYear) <= 1) priority = 0;
+          else if (!targetYear && !season) priority = 1;
+        }
+      }
+      if (priority < 0) continue;
+      const fullUrl = rawUrl.startsWith("http") ? rawUrl : new URL(rawUrl, "https://subtitrari.regielive.ro/").href;
+      if (!seenPages.has(fullUrl)) {
+        seenPages.add(fullUrl);
+        rankedPages.push({ url: fullUrl, priority });
+      }
+    }
+
+    if (rankedPages.length === 0) return list;
+    rankedPages.sort((a, b) => a.priority - b.priority);
+    const chosenPages = rankedPages.slice(0, 2).map((p) => p.url);
+
+    const dlTargets: Array<{ zipUrl: string; pageUrl: string; key: string }> = [];
+    const seenZips = new Set<string>();
+    await Promise.all(
+      chosenPages.map(async (pageUrl) => {
         try {
-          const dlRes = await this.get(`https://www.titrari.ro/get.php?id=${subId}`, {
+          const pageRes = await this.get(pageUrl, {
             headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
               Referer: searchUrl,
+            },
+            signal: AbortSignal.timeout(3_500),
+          });
+          if (!pageRes.ok) return;
+          const pageHtml = (await pageText(pageRes)) ?? "";
+          let countForPage = 0;
+          for (const dlMatch of pageHtml.matchAll(/href=['"]([^'"]*descarca-[^'"]+\.zip)['"]/gi)) {
+            const zipUrl = dlMatch[1]!.startsWith("http") ? dlMatch[1]! : new URL(dlMatch[1]!, pageUrl).href;
+            if (!seenZips.has(zipUrl)) {
+              seenZips.add(zipUrl);
+              const keyMatch = zipUrl.match(/descarca-([^./]+)\.zip/i);
+              dlTargets.push({ zipUrl, pageUrl, key: (keyMatch?.[1] ?? String(dlTargets.length + 1)).replace(/[^a-zA-Z0-9_-]/g, "_") });
+              countForPage += 1;
+              if (countForPage >= 2) break;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }),
+    );
+
+    if (dlTargets.length === 0) return list;
+
+    const downloads = await Promise.all(
+      dlTargets.slice(0, 3).map(async ({ zipUrl, pageUrl, key }): Promise<RomanianSubtitle[]> => {
+        try {
+          const dlRes = await this.get(zipUrl, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              Referer: pageUrl,
             },
             signal: AbortSignal.timeout(4_000),
           });
           if (!dlRes.ok) return [];
           const buf = await readCapped(dlRes, MAX_ARCHIVE_BYTES);
-          if (!buf || buf.length < 10) return [];
+          if (!buf || !isArchiveMagic(buf)) return [];
 
           const found: RomanianSubtitle[] = [];
           const items = await extractSubtitlesFromArchive(buf);
@@ -565,15 +728,14 @@ export class RomanianSubtitleManager {
             if (isEnglishFile(item.name)) continue;
             const baseName = item.name.split("/").pop()?.replace(/\.(srt|vtt)$/i, "") || item.name;
             found.push({
-              id: `titrari_${subId}_${found.length + 1}`,
-              label: `Romanian (Titrari) · ${baseName}`.slice(0, 100),
+              id: `regielive_${key}_${found.length + 1}`,
+              label: `Romanian (RegieLive) · ${baseName}`.slice(0, 100),
               vtt: srtToVtt(item.text),
-              source: "titrari.ro",
+              source: "regielive",
               release: baseName,
             });
             if (found.length >= 2) break;
           }
-
           return found;
         } catch {
           return [];

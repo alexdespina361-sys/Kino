@@ -78,7 +78,7 @@ export interface TitleNoticeOptions {
   persistence: Persistence;
   source: TitleSource;
   followers: () => Follower[];
-  tell?: (profile: string) => void;
+  tell?: (profile: string, notices: readonly TitleNotice[]) => void;
   now?: () => number;
   log?: { warn(message: string): void };
   flushMs?: number;
@@ -104,8 +104,8 @@ export class TitleNoticeBook {
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private lookTimer: ReturnType<typeof setInterval> | undefined;
   private looking: Promise<void> | undefined;
-  private tell: ((profile: string) => void) | undefined;
-  onTell(tell: (profile: string) => void): void {
+  private tell: ((profile: string, notices: readonly TitleNotice[]) => void) | undefined;
+  onTell(tell: (profile: string, notices: readonly TitleNotice[]) => void): void {
     this.tell = tell;
   }
   readonly counts = { asked: 0, failed: 0, notices: 0, told: 0 };
@@ -332,7 +332,7 @@ export class TitleNoticeBook {
       .filter((doc) => doc.nextAt <= now)
       .sort((a, b) => a.nextAt - b.nextAt)
       .slice(0, TITLES_PER_LOOK);
-    const toTell = new Set<string>();
+    const toTell = new Map<string, TitleNotice[]>();
     for (const doc of due) {
       try {
         this.counts.asked++;
@@ -355,13 +355,13 @@ export class TitleNoticeBook {
       () => false,
     );
     if (!kept) return;
-    for (const profile of toTell) {
+    for (const [profile, notices] of toTell) {
       this.counts.told++;
-      (this.tell ?? this.options.tell)?.(profile);
+      (this.tell ?? this.options.tell)?.(profile, notices);
     }
   }
 
-  private async lookAtShow(doc: ShowDoc, toTell: Set<string>): Promise<void> {
+  private async lookAtShow(doc: ShowDoc, toTell: Map<string, TitleNotice[]>): Promise<void> {
     const now = this.now();
     const id = numberOf(doc.key);
     const show = await this.options.source.show(id);
@@ -433,7 +433,7 @@ export class TitleNoticeBook {
     }
   }
 
-  private async lookAtSeries(doc: SeriesDoc, toTell: Set<string>): Promise<void> {
+  private async lookAtSeries(doc: SeriesDoc, toTell: Map<string, TitleNotice[]>): Promise<void> {
     const now = this.now();
     const today = this.today();
     const parts = await this.options.source.parts(numberOf(doc.key));
@@ -501,15 +501,22 @@ export class TitleNoticeBook {
     }
   }
 
-  private add(profileId: string, toTell: Set<string>, notice: TitleNotice) {
+  private add(profileId: string, toTell: Map<string, TitleNotice[]>, notice: TitleNotice) {
     const doc = this.profile(profileId);
     doc.items = [notice, ...doc.items.filter((item) => item.id !== notice.id)].slice(0, TITLE_NOTICES_MAX);
     this.counts.notices++;
-    const day = this.today();
-    const told = doc.told?.day === day ? doc.told.n : 0;
-    if (told < TELLS_PER_DAY && !toTell.has(profileId)) {
-      doc.told = { day, n: told + 1 };
-      toTell.add(profileId);
+    const pending = toTell.get(profileId);
+    if (pending) {
+      const existing = pending.findIndex((item) => item.id === notice.id);
+      if (existing !== -1) pending[existing] = notice;
+      else pending.push(notice);
+    } else {
+      const day = this.today();
+      const told = doc.told?.day === day ? doc.told.n : 0;
+      if (told < TELLS_PER_DAY) {
+        doc.told = { day, n: told + 1 };
+        toTell.set(profileId, [notice]);
+      }
     }
     this.touch(`p:${profileId}`);
   }

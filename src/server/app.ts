@@ -5,7 +5,7 @@ import fastifyCompress from "@fastify/compress";
 import fastifyStatic from "@fastify/static";
 import fastifyWebsocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
-import { AnimeHintSchema, isHttpUrl, isNameLanguage, LibraryKindSchema, LibrarySectionSchema, NAME_ID, NAMES_AT_ONCE, type LibraryItem, type Registration } from "../shared";
+import { AnimeHintSchema, isHttpUrl, isNameLanguage, LibraryKindSchema, LibrarySectionSchema, NAME_ID, NAMES_AT_ONCE, type LibraryItem, type NameLanguage, type Registration } from "../shared";
 import type { GoogleConfig } from "./accounts/google";
 import { createAnimeSkipLookup, type AnimeSkipLookup } from "./anime/skipTimes";
 import type { PasswordCost } from "./accounts/password";
@@ -264,10 +264,10 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const klipyKey = /^[A-Za-z0-9_-]{8,200}$/.test(klipyWritten) ? klipyWritten : "";
   if (klipyWritten && !klipyKey) app.log.warn("KLIPY_KEY does not look like a KLIPY key: the chats have no GIFs.");
   const stickersOn = accounts?.stickers.on === true;
-  const pushHub = accounts ? new PushHub(accounts, options.push, app.log) : undefined;
+  const pushHub = accounts ? new PushHub(accounts, options.push, app.log, options.names) : undefined;
   if (options.titleNotices) {
     const titleNotices = options.titleNotices;
-    titleNotices.onTell((profile) => void pushHub?.titleNotice(profile));
+    titleNotices.onTell((profile, notices) => void pushHub?.titleNotice(profile, notices));
     app.addHook("onListen", async () => titleNotices.start());
     app.addHook("onClose", async () => titleNotices.close());
   }
@@ -317,16 +317,20 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const searching = new Map<string, number>();
   let searchingInAll = 0;
   const { perAddress: searchesPerAddress = 3, inAll: searchesInAll = 32 } = options.searchesAtOnce ?? {};
-  app.get<{ Querystring: { q?: string } }>("/api/library/search", async (request, reply) => {
+  app.get<{ Querystring: { q?: string; lang?: string } }>("/api/library/search", async (request, reply) => {
     const q = request.query.q ?? "";
     if (typeof q !== "string") return reply.code(400).send({ error: "Bad 'q' parameter" });
+    const rawLang = request.query.lang;
+    const lang = typeof rawLang === "string" && isNameLanguage(rawLang) ? rawLang : undefined;
+    const accept = String(request.headers["accept-language"] ?? "").toLowerCase();
+    const fallbackLang: NameLanguage | undefined = lang ? undefined : /\bit\b/.test(accept) && !/\bro\b/.test(accept) ? "it" : "ro";
     const mine = searching.get(request.ip) ?? 0;
     if (mine >= searchesPerAddress || searchingInAll >= searchesInAll) return reply.header("Retry-After", 2).code(429).send({ error: "rate_limited", retryAfter: 2 });
     searching.set(request.ip, mine + 1);
     searchingInAll += 1;
     let found: Awaited<ReturnType<typeof library.search>>;
     try {
-      found = await library.search(q);
+      found = await library.search(q, lang, fallbackLang);
     } finally {
       searchingInAll -= 1;
       const left = (searching.get(request.ip) ?? 1) - 1;

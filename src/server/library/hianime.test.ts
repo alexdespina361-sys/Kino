@@ -5,8 +5,10 @@ import {
   getHiAnimeAiredTime,
   getHiAnimeEpisodes,
   getHiAnimeServers,
+  lookupArmMalIds,
   normalizeAnimeTitle,
   resolveHiAnimeEpisodeStream,
+  resolveZokoDirectMal,
   searchHiAnime,
 } from "./hianime";
 
@@ -294,5 +296,83 @@ describe("hianime library", () => {
     expect(result?.stream.src).toBe("https://hls.test/9902/sub.m3u8");
     expect(result?.alternate?.type).toBe("dub");
     expect(result?.alternate?.stream.src).toBe("https://hls.test/9902/dub.m3u8");
+  });
+
+  it("lookupArmMalIds maps movies, seasonal TV, and continuous null-season shows safely", async () => {
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("id=129")) {
+        return {
+          ok: true,
+          json: async () => [
+            { myanimelist: 199, media: "MOVIE", "themoviedb-season": null },
+          ],
+        };
+      }
+      if (u.includes("id=1429")) {
+        return {
+          ok: true,
+          json: async () => [
+            { myanimelist: 16498, media: "TV", "themoviedb-season": 1 },
+            { myanimelist: 18397, media: "OVA", "themoviedb-season": 0 },
+            { myanimelist: 40028, media: "TV", "themoviedb-season": 4 },
+            { myanimelist: 51535, media: "SPECIAL", "themoviedb-season": 4 },
+            { myanimelist: 48583, media: "TV", "themoviedb-season": 4 },
+          ],
+        };
+      }
+      if (u.includes("id=37854")) {
+        return {
+          ok: true,
+          json: async () => [
+            { myanimelist: 21, media: "TV", "themoviedb-season": null },
+          ],
+        };
+      }
+      return { ok: false, status: 500 };
+    }) as unknown as typeof fetch;
+
+    expect(await lookupArmMalIds("129", { isTv: false, fetcher: fakeFetch })).toEqual({ malIds: [199], seasonMatched: true });
+    expect(await lookupArmMalIds("1429", { isTv: true, season: 4, fetcher: fakeFetch })).toEqual({
+      malIds: [40028, 48583, 51535],
+      seasonMatched: true,
+    });
+    expect(await lookupArmMalIds("37854", { isTv: true, season: 23, fetcher: fakeFetch })).toEqual({
+      malIds: [21],
+      seasonMatched: false,
+    });
+    expect(await lookupArmMalIds("999999", { isTv: false, fetcher: fakeFetch })).toEqual({
+      malIds: [],
+      seasonMatched: false,
+    });
+  });
+
+  it("resolveZokoDirectMal resolves parallel sub+dub directly and promotes alternate on primary miss", async () => {
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u === "https://zokoanime.video/stream/mal/40028/15/sub") {
+        return { ok: true, text: async () => `window.__P="${makeZokoBlob({ src: "https://hls.test/aot/sub.m3u8", subtitles: [{ lang: "en", label: "English", src: "https://hls.test/aot/en.vtt" }] })}"` };
+      }
+      if (u === "https://zokoanime.video/stream/mal/40028/15/dub") {
+        return { ok: true, text: async () => `window.__P="${makeZokoBlob({ src: "https://hls.test/aot/dub.m3u8", subtitles: [] })}"` };
+      }
+      if (u === "https://zokoanime.video/stream/mal/40028/16/sub") {
+        return { ok: false, status: 404 };
+      }
+      if (u === "https://zokoanime.video/stream/mal/40028/16/dub") {
+        return { ok: true, text: async () => `window.__P="${makeZokoBlob({ src: "https://hls.test/aot/dub16.m3u8", subtitles: [] })}"` };
+      }
+      return { ok: false, status: 404 };
+    }) as unknown as typeof fetch;
+
+    const hit = await resolveZokoDirectMal(40028, 15, { mode: "sub", fetcher: fakeFetch });
+    expect(hit?.type).toBe("sub");
+    expect(hit?.stream.src).toBe("https://hls.test/aot/sub.m3u8");
+    expect(hit?.alternate?.type).toBe("dub");
+    expect(hit?.altDubStream?.stream.src).toBe("https://hls.test/aot/dub.m3u8");
+
+    const fallbackDub = await resolveZokoDirectMal(40028, 16, { mode: "sub", fetcher: fakeFetch });
+    expect(fallbackDub?.type).toBe("dub");
+    expect(fallbackDub?.stream.src).toBe("https://hls.test/aot/dub16.m3u8");
   });
 });

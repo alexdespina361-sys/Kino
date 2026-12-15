@@ -344,13 +344,66 @@ export async function getRomanianDubSource(info: DubLookupInfo & { season?: numb
             });
             if (detailRes.ok) {
               const details = await jsonOf<{ embed_frame_url?: string }>(detailRes);
-              if (details?.embed_frame_url) {
-                return {
-                  stream: {
-                    url: details.embed_frame_url,
-                    type: "hls",
-                  },
-                };
+              if (details?.embed_frame_url && /^https?:\/\//i.test(details.embed_frame_url)) {
+                const frameUrl = details.embed_frame_url;
+                let framePath = "";
+                try {
+                  framePath = new URL(frameUrl).pathname.toLowerCase();
+                } catch {
+                  framePath = "";
+                }
+                if (framePath.endsWith(".m3u8") || framePath.endsWith(".mp4")) {
+                  return {
+                    stream: {
+                      url: frameUrl,
+                      type: framePath.endsWith(".mp4") ? "mp4" : "hls",
+                    },
+                  };
+                }
+                if (framePath && !framePath.endsWith(".html") && !framePath.endsWith(".htm")) {
+                  try {
+                    const probe = await get(frameUrl, {
+                      headers: {
+                        "User-Agent": "Mozilla/5.0",
+                        "Referer": "https://byseraguci.com/",
+                      },
+                      signal: AbortSignal.timeout(2000),
+                    });
+                    const ct = (probe.headers.get("content-type") || "").toLowerCase();
+                    if (probe.ok && ct.includes("video/mp4")) {
+                      await probe.body?.cancel?.().catch(() => {});
+                      return {
+                        stream: {
+                          url: frameUrl,
+                          type: "mp4",
+                        },
+                      };
+                    }
+                    if (probe.ok && !ct.includes("text/html")) {
+                      let prefix = "";
+                      if (probe.body?.getReader) {
+                        const reader = probe.body.getReader();
+                        const { value } = await reader.read();
+                        await reader.cancel().catch(() => {});
+                        if (value) prefix = new TextDecoder().decode(value);
+                      } else {
+                        prefix = await probe.text();
+                      }
+                      if (prefix.includes("#EXTM3U")) {
+                        return {
+                          stream: {
+                            url: frameUrl,
+                            type: "hls",
+                          },
+                        };
+                      }
+                    } else {
+                      await probe.body?.cancel?.().catch(() => {});
+                    }
+                  } catch {
+                    // ignore invalid/HTML embed frame URL
+                  }
+                }
               }
             }
           }

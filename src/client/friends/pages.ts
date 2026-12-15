@@ -218,6 +218,14 @@ export function friendGrid(view: View, state: FriendsState | null, lists: Asked<
     };
   }
 
+  if (view.tab === "watched") {
+    if (!friend.activity) return none(hint ?? t("friends.notSharingActivity", { name: friend.name }));
+    const entries = (state?.activity ?? [])
+      .filter((item) => item.friend === friend.id)
+      .map((item) => entryOfActivity(item, friend.name, now));
+    return { ...page, entries, empty: t("friends.noWatched", { name: friend.name }) };
+  }
+
   if (!friend.ratings) return none(t("friends.notSharingRatings", { name: friend.name }));
   if (!ratings) return none(t("common.loading"));
   if (!ratings.data) return none(ratings.problem ?? t("common.loading"));

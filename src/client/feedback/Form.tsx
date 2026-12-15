@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { FEEDBACK_AREA_GROUPS, FEEDBACK_DETAILS_FOR, FEEDBACK_FREQUENCIES, FEEDBACK_LIMITS, FEEDBACK_SEVERITIES, type FeedbackArea } from "../../shared";
 import { useT, type Key } from "../i18n";
 import { ChevronIcon, SendIcon, ShieldIcon } from "../shared/icons";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 import type { SendFailure } from "./api";
 import { collectContext, type Include } from "./diagnostics";
 import type { FormState } from "./formState";
@@ -20,6 +21,7 @@ export interface FormProps {
   onSend: () => void;
   onWhere: () => void;
   signedIn: boolean;
+  tv?: boolean;
 }
 
 export const groupOf = (area: FeedbackArea) => FEEDBACK_AREA_GROUPS.find((group) => (group.areas as readonly string[]).includes(area))?.id ?? "general";
@@ -28,7 +30,7 @@ const INCLUDES: Array<keyof Include> = ["device", "steps", "errors", "playback"]
 
 const counter = (value: string, max: number) => (value.length > max * 0.8 ? `${value.length} / ${max}` : null);
 
-export function FormScreen({ form, onChange, pictures, pieces, send, onSend, onWhere, signedIn }: FormProps) {
+export function FormScreen({ form, onChange, pictures, pieces, send, onSend, onWhere, signedIn, tv = false }: FormProps) {
   const t = useT();
   const questions = FEEDBACK_DETAILS_FOR[form.kind];
   const answered = questions.some((key) => (form.details[key] ?? "").trim() !== "");
@@ -61,18 +63,44 @@ export function FormScreen({ form, onChange, pictures, pieces, send, onSend, onW
         </Section>
 
         <Section title={t(`feedback.say.${form.kind}` as Key)}>
-          <textarea
-            className="fb-text"
-            rows={5}
-            maxLength={FEEDBACK_LIMITS.text}
-            value={form.text}
-            placeholder={t(`feedback.say.${form.kind}.hint` as Key)}
-            aria-label={t(`feedback.say.${form.kind}` as Key)}
-            data-nav
-            data-autofocus
-            data-testid="fb-text"
-            onChange={(event) => onChange({ text: event.target.value })}
-          />
+          {tv ? (
+            <div className="tv-kbd-wrap">
+              <textarea
+                className="fb-text"
+                rows={5}
+                maxLength={FEEDBACK_LIMITS.text}
+                value={form.text}
+                placeholder={t(`feedback.say.${form.kind}.hint` as Key)}
+                aria-label={t(`feedback.say.${form.kind}` as Key)}
+                data-nav
+                data-autofocus
+                data-testid="fb-text"
+                onChange={(event) => onChange({ text: event.target.value })}
+              />
+              <TvKeyboardButton
+                mode="text"
+                label={t(`feedback.say.${form.kind}` as Key)}
+                value={form.text}
+                onChange={(next) => onChange({ text: next })}
+                maxLength={FEEDBACK_LIMITS.text}
+                placeholder={t(`feedback.say.${form.kind}.hint` as Key)}
+                testId="fb-text-kbd"
+              />
+            </div>
+          ) : (
+            <textarea
+              className="fb-text"
+              rows={5}
+              maxLength={FEEDBACK_LIMITS.text}
+              value={form.text}
+              placeholder={t(`feedback.say.${form.kind}.hint` as Key)}
+              aria-label={t(`feedback.say.${form.kind}` as Key)}
+              data-nav
+              data-autofocus
+              data-testid="fb-text"
+              onChange={(event) => onChange({ text: event.target.value })}
+            />
+          )}
           {left ? <small className="fb-count">{left}</small> : null}
         </Section>
 
@@ -88,15 +116,38 @@ export function FormScreen({ form, onChange, pictures, pieces, send, onSend, onW
                 {questions.map((key) => (
                   <label key={key} className="fb-field">
                     <span>{t(`feedback.detail.${key}` as Key)}</span>
-                    <textarea
-                      rows={3}
-                      maxLength={FEEDBACK_LIMITS.detail}
-                      value={form.details[key] ?? ""}
-                      placeholder={t(`feedback.detail.${key}.hint` as Key)}
-                      data-nav
-                      data-testid={`fb-detail-${key}`}
-                      onChange={(event) => onChange({ details: { ...form.details, [key]: event.target.value } })}
-                    />
+                    {tv ? (
+                      <div className="tv-kbd-wrap">
+                        <textarea
+                          rows={3}
+                          maxLength={FEEDBACK_LIMITS.detail}
+                          value={form.details[key] ?? ""}
+                          placeholder={t(`feedback.detail.${key}.hint` as Key)}
+                          data-nav
+                          data-testid={`fb-detail-${key}`}
+                          onChange={(event) => onChange({ details: { ...form.details, [key]: event.target.value } })}
+                        />
+                        <TvKeyboardButton
+                          mode="text"
+                          label={t(`feedback.detail.${key}` as Key)}
+                          value={form.details[key] ?? ""}
+                          onChange={(next) => onChange({ details: { ...form.details, [key]: next } })}
+                          maxLength={FEEDBACK_LIMITS.detail}
+                          placeholder={t(`feedback.detail.${key}.hint` as Key)}
+                          testId={`fb-detail-${key}-kbd`}
+                        />
+                      </div>
+                    ) : (
+                      <textarea
+                        rows={3}
+                        maxLength={FEEDBACK_LIMITS.detail}
+                        value={form.details[key] ?? ""}
+                        placeholder={t(`feedback.detail.${key}.hint` as Key)}
+                        data-nav
+                        data-testid={`fb-detail-${key}`}
+                        onChange={(event) => onChange({ details: { ...form.details, [key]: event.target.value } })}
+                      />
+                    )}
                   </label>
                 ))}
               </div>

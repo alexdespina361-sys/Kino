@@ -99,7 +99,7 @@ describe("fallbackSubtitles", () => {
     expect(vtt).toContain("Episode 1");
 
     const callsAfterFirst = networkCalls;
-    expect(callsAfterFirst).toBe(4);
+    expect(callsAfterFirst).toBe(5);
 
     const ep2Subs = await manager.getSubtitles({ title: "Sakamoto Days", season: 1, episode: 2 });
     expect(ep2Subs).toHaveLength(1);
@@ -157,6 +157,89 @@ describe("fallbackSubtitles", () => {
     const manager = new FallbackSubtitleManager(undefined, get);
     expect(await manager.getSubtitles({ title: "Nowhere", season: 1, episode: 1 })).toEqual([]);
     expect(await manager.getSubtitles({ title: "Nowhere", season: 1, episode: 2 })).toEqual([]);
-    expect(asked).toHaveLength(1);
+    expect(asked).toHaveLength(2);
+  });
+
+  it("fetches Gestdown Addic7ed EN+RO episode subtitles with cached show ID across episodes", async () => {
+    const asked: string[] = [];
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      asked.push(url);
+      if (url.includes("api.gestdown.info/shows/search/Breaking%20Bad")) {
+        return Response.json({ shows: [{ id: "gd-bb", name: "Breaking Bad", tmdbId: 1396 }] });
+      }
+      if (url.endsWith("/subtitles/get/gd-bb/1/1/en")) {
+        return Response.json({
+          matchingSubtitles: [
+            { subtitleId: "e1-hi", version: "WEB", completed: true, hearingImpaired: true, downloadCount: 999, downloadUri: "/subtitles/download/e1-hi" },
+            { subtitleId: "e1-clean", version: "0tv", completed: true, hearingImpaired: false, corrected: true, hd: true, downloadCount: 400, downloadUri: "/subtitles/download/e1-clean" },
+          ],
+        });
+      }
+      if (url.endsWith("/subtitles/get/gd-bb/1/1/ro")) {
+        return Response.json({ matchingSubtitles: [] });
+      }
+      if (url.endsWith("/subtitles/get/gd-bb/1/2/en")) {
+        return Response.json({
+          matchingSubtitles: [
+            { subtitleId: "e2-clean", version: "0tv", completed: true, hearingImpaired: false, downloadCount: 200, downloadUri: "/subtitles/download/e2-clean" },
+          ],
+        });
+      }
+      if (url.endsWith("/subtitles/get/gd-bb/1/2/ro")) {
+        return Response.json({ matchingSubtitles: [] });
+      }
+      if (url.endsWith("/subtitles/download/e1-clean")) {
+        return new Response("1\n00:00:01,000 --> 00:00:03,000\nClean E1");
+      }
+      if (url.endsWith("/subtitles/download/e1-hi")) {
+        return new Response("1\n00:00:01,000 --> 00:00:03,000\nHI E1");
+      }
+      if (url.endsWith("/subtitles/download/e2-clean")) {
+        return new Response("1\n00:00:01,000 --> 00:00:03,000\nClean E2");
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const manager = new FallbackSubtitleManager(undefined, fakeFetch);
+    const ep1 = await manager.getSubtitles({ title: "Breaking Bad", season: 1, episode: 1, tmdbId: 1396 });
+    expect(ep1.length).toBeGreaterThanOrEqual(1);
+    expect(ep1[0]!.url).toContain("-gestdown.vtt");
+    expect(ep1[0]!.label).toContain("0tv");
+
+    const ep2 = await manager.getSubtitles({ title: "Breaking Bad", season: 1, episode: 2, tmdbId: 1396 });
+    expect(ep2).toHaveLength(1);
+    expect(asked.filter((u) => u.includes("/shows/search/"))).toHaveLength(1);
+  });
+
+  it("fetches YTS-Subs movie subtitles (preferring BluRay non-HI) and unpacks direct 1-hop ZIP", async () => {
+    const zip = makeZip([
+      { name: "Inception.2010.1080p.BluRay.srt", content: "1\n00:00:01,000 --> 00:00:03,000\nDream level 1" },
+    ]);
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === "https://yts-subs.com/movie-imdb/tt1375666") {
+        return new Response(
+          `<table>
+            <tr data-id="1"><td><span class="label">1</span></td><td><span class="sub-lang">English</span></td><td><a href="/subtitles/inception-cam">Inception CAM</a></td></tr>
+            <tr data-id="2"><td><span class="label">15</span></td><td><span class="sub-lang">English</span></td><td><a href="/subtitles/inception-bluray">Inception 1080p BluRay YTS</a></td></tr>
+          </table>`,
+          { status: 200 },
+        );
+      }
+      if (url === "https://subtitles.yts-subs.com/subtitles/inception-bluray.zip") {
+        return new Response(new Uint8Array(zip), { status: 200 });
+      }
+      if (url === "https://subtitles.yts-subs.com/subtitles/inception-cam.zip") {
+        return new Response(new Uint8Array(zip), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const manager = new FallbackSubtitleManager(undefined, fakeFetch);
+    const tracks = await manager.getMovieSubtitles("tt1375666", "Inception");
+    expect(tracks.length).toBeGreaterThanOrEqual(1);
+    expect(tracks[0]!.url).toContain("-yts.vtt");
+    expect(tracks[0]!.label).toContain("BluRay");
   });
 });

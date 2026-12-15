@@ -1,4 +1,4 @@
-import { isHttpUrl, normalizeLang, releaseRank, MAX_ALTERNATES, type AlternateSource, type EpisodeRef, type NextEpisode, type SeriesInfo, type SubtitleTrack } from "../../../shared";
+import { isHttpUrl, languageName, normalizeLang, releaseRank, MAX_ALTERNATES, type AlternateSource, type EpisodeRef, type NextEpisode, type SeriesInfo, type SubtitleTrack } from "../../../shared";
 import { withAnimeHint, sourceSkipTimes, type AnimeFacts } from "../../anime/hint";
 import { remember } from "../../boundedMap";
 import { FILMPIRE_TMDB_API_KEY, playerSeasonCounts, probePlayback, type ProbeRecord } from "../../library/filmpire";
@@ -45,12 +45,18 @@ async function getText(get: typeof fetch, url: string, headers: Record<string, s
   return res.text();
 }
 
+const wasmCache = new Map<string, Uint8Array>();
+
 export async function decryptWasm(get: typeof fetch, encBase64: string, wasmUrl: string, referer: string): Promise<string[]> {
-  const wasmRes = await get(wasmUrl, {
-    headers: { "user-agent": UA, referer },
-  });
-  if (!wasmRes.ok) throw new Error(`Failed to fetch wasm from ${wasmUrl}`);
-  const wasm = new Uint8Array(await wasmRes.arrayBuffer());
+  let wasm = wasmCache.get(wasmUrl);
+  if (!wasm) {
+    const wasmRes = await get(wasmUrl, {
+      headers: { "user-agent": UA, referer },
+    });
+    if (!wasmRes.ok) throw new Error(`Failed to fetch wasm from ${wasmUrl}`);
+    wasm = new Uint8Array(await wasmRes.arrayBuffer());
+    remember(wasmCache, wasmUrl, wasm, 10);
+  }
   const decrypted = await decryptInThread(wasm, Buffer.from(encBase64, "base64"));
   return decrypted.split("\n").map((s) => s.trim()).filter(isHttpUrl);
 }
@@ -202,7 +208,7 @@ function isSecurityBlock(err: unknown): boolean {
 export interface VidLinkResolvedStream {
   streamUrl: string;
   type: "mp4" | "hls";
-  qualities: Array<{ label: string; url: string; type: "mp4" | "hls"; referer?: string }>;
+  qualities: Array<{ label: string; url: string; type: "mp4" | "hls"; referer?: string; codec?: string }>;
   captions: Array<{ label: string; url: string; lang?: string }>;
 }
 
@@ -249,56 +255,102 @@ export async function resolveVidLinkStream(
         "user-agent": UA,
         origin: "https://vidlink.pro",
         referer: "https://vidlink.pro/",
+        "X-Playback-Environment": "standard",
       },
       signal: AbortSignal.timeout(timeoutMs ?? 6000),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as {
+      sourceId?: string;
+      linkType?: number;
       stream?: {
+        linkType?: number;
         type?: string;
         playlist?: string;
-        qualities?: Record<string, { url?: string; type?: string; headers?: { referer?: string } }>;
+        qualities?: Record<string, { url?: string; type?: string; codecName?: string; linkType?: number; headers?: { referer?: string } }>;
         headers?: { referer?: string };
         captions?: Array<{ url?: string; language?: string; type?: string }>;
       };
     };
     if (!data?.stream) return null;
 
+    const isDeadOrDashUrl = (raw: string, type?: string): boolean => {
+      if (type?.toLowerCase() === "dash") return true;
+      try {
+        const parsed = new URL(raw);
+        const host = parsed.hostname.toLowerCase();
+        if (host === "fzmovies.cms" || host.endsWith(".fzmovies.cms")) return true;
+        if (host === "ailok.pe" || host.endsWith(".ailok.pe")) return true;
+        const path = parsed.pathname.toLowerCase();
+        if (path.endsWith(".mpd") || path.includes(".html") || path.includes("/info/")) return true;
+        return false;
+      } catch {
+        return true;
+      }
+    };
+
     const normalizeCdnUrl = (u: string) => u.replace(/^https?:\/\/bcdn\d+\.hakunaymatata\.com/i, "https://bcdn.hakunaymatata.com");
     const streamHeaders = data.stream.headers;
 
-    const qualities: Array<{ label: string; url: string; type: "mp4" | "hls"; referer?: string }> = [];
-    if (data.stream.playlist && isHttpUrl(data.stream.playlist)) {
+    const qualities: Array<{ label: string; url: string; type: "mp4" | "hls"; referer?: string; codec?: string }> = [];
+    if (data.stream.playlist && isHttpUrl(data.stream.playlist) && !isDeadOrDashUrl(data.stream.playlist, data.stream.type)) {
       const cleanUrl = normalizeCdnUrl(data.stream.playlist);
       qualities.push({ label: "Auto (HLS)", url: cleanUrl, type: "hls", referer: streamHeaders?.referer });
     }
     if (data.stream.qualities) {
-      const qKeys = Object.keys(data.stream.qualities).sort((a, b) => Number(b) - Number(a));
+      const isHevcQuality = (qKey: string): boolean => {
+        const c = data.stream?.qualities?.[qKey]?.codecName?.toLowerCase() ?? "";
+        return c.includes("hevc") || c.includes("h265") || c.includes("h.265");
+      };
+      const qKeys = Object.keys(data.stream.qualities).sort((a, b) => {
+        const hevcDiff = Number(isHevcQuality(a)) - Number(isHevcQuality(b));
+        if (hevcDiff !== 0) return hevcDiff;
+        return Number(b) - Number(a);
+      });
       for (const q of qKeys) {
         const item = data.stream.qualities[q];
-        if (item?.url && isHttpUrl(item.url)) {
+        if (item?.url && isHttpUrl(item.url) && !isDeadOrDashUrl(item.url, item.type)) {
           const cleanUrl = normalizeCdnUrl(item.url);
           qualities.push({
             label: `${q}p`,
             url: cleanUrl,
             type: item.type === "hls" || cleanUrl.includes(".m3u8") ? "hls" : "mp4",
             referer: item.headers?.referer || streamHeaders?.referer,
+            ...(item.codecName ? { codec: item.codecName } : {}),
           });
         }
       }
     }
     if (qualities.length === 0) return null;
 
-    const captions: Array<{ label: string; url: string; lang?: string }> = [];
+    const humanSubs: Array<{ label: string; url: string; lang?: string }> = [];
+    const otherSubs: Array<{ label: string; url: string; lang?: string }> = [];
+    const autoSubs: Array<{ label: string; url: string; lang?: string }> = [];
     for (const cap of data.stream.captions || []) {
       if (cap.url && isHttpUrl(cap.url)) {
-        captions.push({
-          label: cap.language || "Subtitle",
-          url: cap.url,
-          lang: cap.language,
-        });
+        const baseLabel = cap.language || "Subtitle";
+        if (cap.url.includes("/msubt/")) {
+          autoSubs.push({
+            label: `${baseLabel} · Auto`,
+            url: cap.url,
+            lang: cap.language,
+          });
+        } else if (cap.url.includes("/subtitle/")) {
+          humanSubs.push({
+            label: baseLabel,
+            url: cap.url,
+            lang: cap.language,
+          });
+        } else {
+          otherSubs.push({
+            label: baseLabel,
+            url: cap.url,
+            lang: cap.language,
+          });
+        }
       }
     }
+    const captions = [...humanSubs, ...otherSubs, ...autoSubs];
 
     return {
       streamUrl: qualities[0]!.url,
@@ -318,6 +370,7 @@ export async function resolveVixSrcStream(
   season?: string | null,
   episode?: string | null,
   timeoutMs: number = 5000,
+  originalLang?: string,
 ): Promise<VixSrcResolvedStream | null> {
   const s = season || "1";
   const e = episode || "1";
@@ -366,41 +419,107 @@ export async function resolveVixSrcStream(
 
     if (!playlistBase || !token || !expires) return null;
 
-    const masterPlaylistUrl = `${playlistBase}?ub=1&token=${encodeURIComponent(token)}&expires=${encodeURIComponent(expires)}&h=1`;
+    const canPlayFhd = /window\.canPlayFHD\s*=\s*true\b/i.test(html);
+    const sep = playlistBase.includes("?") ? "&" : "?";
+    const masterPlaylistUrl = `${playlistBase}${sep}token=${encodeURIComponent(token)}&expires=${encodeURIComponent(expires)}${canPlayFhd ? "&h=1" : ""}`;
     if (!isHttpUrl(masterPlaylistUrl)) return null;
 
-    const subtitles: SubtitleTrack[] = [];
-    try {
-      const plRes = await get(masterPlaylistUrl, {
-        headers: {
-          "user-agent": UA,
-          referer: embedUrl,
-          Origin: "https://vixsrc.to",
-        },
-        signal: AbortSignal.timeout(Math.min(timeoutMs, 3000)),
-      });
-      if (plRes.ok) {
-        const m3u8 = await plRes.text();
-        const subMatches = [...m3u8.matchAll(/#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*?NAME="([^"]+)"[^\n]*?LANGUAGE="([^"]+)"[^\n]*?URI="([^"]+)"/g)];
-        let subIdx = 0;
-        for (const match of subMatches) {
-          const name = match[1] ?? "";
-          const rawLang = match[2] ?? "";
-          const uri = match[3] ?? "";
-          if (uri) {
-            const fullUri = new URL(uri, playlistBase).href;
-            const normLang = normalizeLang(rawLang) || rawLang;
-            subtitles.push({
-              id: 7000 + subIdx++,
-              url: `/api/proxy?url=${encodeURIComponent(fullUri)}&referer=${encodeURIComponent(embedUrl)}&format=vtt`,
-              label: name,
-              lang: normLang,
-            });
-          }
-        }
+    const plRes = await get(masterPlaylistUrl, {
+      headers: {
+        "user-agent": UA,
+        referer: embedUrl,
+      },
+      signal: AbortSignal.timeout(Math.min(timeoutMs, 3000)),
+    });
+    if (!plRes.ok) return null;
+    const m3u8 = await plRes.text();
+    if (!m3u8.includes("#EXTM3U")) return null;
+
+    const subLines = m3u8.match(/#EXT-X-MEDIA:TYPE=SUBTITLES[^\r\n]*/g) ?? [];
+    const audioLangs = [...m3u8.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\r\n]*?LANGUAGE="([^"]+)"/gi)]
+      .map((m) => (normalizeLang(m[1] ?? "") || m[1] || "").toLowerCase())
+      .filter(Boolean);
+
+    const orig = normalizeLang(originalLang);
+    if (orig && orig !== "it") {
+      if (audioLangs.length > 0 && audioLangs.every((l) => l === "it")) {
+        return null;
       }
-    } catch {
-      // Subtitle parse failure should not block video playback
+      if (
+        audioLangs.length === 0 &&
+        subLines.some((line) => {
+          const name = line.match(/NAME="([^"]+)"/)?.[1] ?? "";
+          const rawLang = line.match(/LANGUAGE="([^"]+)"/)?.[1] ?? "";
+          const langCode = (normalizeLang(rawLang) || rawLang).toLowerCase();
+          return /(?:^|[^a-z])it(?:a)?[-_\s]?forced\b/i.test(name) || (langCode === "it" && /\bFORCED=YES\b|\bforced\b/i.test(line));
+        })
+      ) {
+        return null;
+      }
+    }
+
+    const unwrapVixSubUrl = async (subUri: string): Promise<string | null> => {
+      try {
+        const parsed = new URL(subUri);
+        const pathLower = parsed.pathname.toLowerCase();
+        const isDirectSub =
+          (pathLower.endsWith(".vtt") || pathLower.endsWith(".srt")) &&
+          !subUri.includes(".m3u8") &&
+          !/[?&]type=subtitle\b/i.test(subUri);
+        if (isDirectSub) return subUri;
+
+        const subRes = await get(subUri, {
+          headers: { "user-agent": UA, referer: embedUrl },
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 2000)),
+        });
+        if (!subRes.ok) return null;
+        const body = await subRes.text();
+        if (/^WEBVTT/i.test(body.trimStart())) return subUri;
+        if (!body.includes("#EXTM3U")) return null;
+        const lines = body
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith("#"));
+        const directLine = lines.find((l) => /\.vtt(?:$|[?#])|\.srt(?:$|[?#])/i.test(l)) ?? lines[0];
+        if (!directLine) return null;
+        const resolved = new URL(directLine, subUri).href;
+        if (resolved.includes(".m3u8")) return null;
+        return resolved;
+      } catch {
+        return null;
+      }
+    };
+
+    const rawSubEntries = subLines
+      .slice(0, 30)
+      .map((line) => {
+        const name = line.match(/NAME="([^"]+)"/)?.[1] ?? "";
+        const rawLang = line.match(/LANGUAGE="([^"]+)"/)?.[1] ?? "";
+        const uri = line.match(/URI="([^"]+)"/)?.[1] ?? "";
+        return { name, rawLang, uri };
+      })
+      .filter((entry) => Boolean(entry.uri && entry.name));
+
+    const unwrappedSubs = await Promise.all(
+      rawSubEntries.map(async ({ name, rawLang, uri }) => {
+        const fullUri = new URL(uri, playlistBase).href;
+        const unwrapped = await unwrapVixSubUrl(fullUri);
+        if (!unwrapped) return null;
+        return { name, rawLang, unwrapped };
+      }),
+    );
+
+    const subtitles: SubtitleTrack[] = [];
+    let subIdx = 0;
+    for (const entry of unwrappedSubs) {
+      if (!entry) continue;
+      const normLang = normalizeLang(entry.rawLang) || entry.rawLang;
+      subtitles.push({
+        id: 7000 + subIdx++,
+        url: `/api/proxy?url=${encodeURIComponent(entry.unwrapped)}&referer=${encodeURIComponent(embedUrl)}&format=vtt`,
+        label: entry.name,
+        lang: normLang,
+      });
     }
 
     return {
@@ -450,7 +569,7 @@ export type ExtrasLookup = (ask: ExtrasAsk, get: typeof fetch) => Extras;
  * goes with the film, and the rest is for the next look (the Romanian sites' answers are kept once they come, so the next episode has them from the start).
  * The subtitle site's list takes a fraction of a second; the Romanian sites, which send whole archives, a few seconds when the title is new to them.
  */
-export const EXTRAS_GRACE_MS = 4_000;
+export const EXTRAS_GRACE_MS = 900;
 
 /**
  * Ranks a subtitle file by release quality keywords.
@@ -458,57 +577,122 @@ export const EXTRAS_GRACE_MS = 4_000;
  * Second to `releaseRank` (shared/tracks.ts), the order the screens turn a track on by: WEB, then BluRay, then DVD, then the rest, and a file of
  * only songs or forced lines last, as measured against the site's streams. This only tells apart files that order puts level.
  */
-export function subtitleQualityScore(fileName?: string): number {
-  if (!fileName) return 0;
-  const f = fileName.toLowerCase();
+export function subtitleQualityScore(fileName?: string, fpsMilli?: number): number {
+  if (!fileName && !fpsMilli) return 0;
+  const f = (fileName ?? "").toLowerCase();
   let score = 0;
-  if (/\b(?:web-?dl|webrip|bluray|bdrip|remux|retail|official|sdh|proper)\b/i.test(f)) score += 10;
-  if (/\b(?:netflix|amazon|disney|apple|hulu|hbo)\b/i.test(f)) score += 5;
-  if (/\b(?:1080p|2160p|4k|720p)\b/i.test(f)) score += 3;
-  if (/\b(?:dvdrip|xvid|divx|tvrip|cam|ts|tc|telecine|workprint)\b/i.test(f)) score -= 10;
+  if (f) {
+    if (/\b(?:web-?dl|webrip|bluray|bdrip|remux|retail|official|sdh|proper)\b/i.test(f)) score += 10;
+    if (/\b(?:netflix|amazon|disney|apple|hulu|hbo)\b/i.test(f)) score += 5;
+    if (/\b(?:1080p|2160p|4k|720p)\b/i.test(f)) score += 3;
+    if (/\b(?:dvdrip|xvid|divx|tvrip|cam|hdcam|camrip|r[456]cam|r[456]|ts|hdts|telesync|tc|telecine|workprint|dvdscr|screener)\b/i.test(f)) score -= 10;
+    if (/\bpal\b/i.test(f)) score -= 10;
+    if (/\bcd[.\s_-]*[12]\b/i.test(f)) score -= 15;
+  }
+  if (fpsMilli !== undefined) {
+    if (fpsMilli >= 24900 && fpsMilli <= 25100) score -= 12;
+    else if (fpsMilli >= 23900 && fpsMilli <= 24100) score += 4;
+  }
   return score;
 }
 
 /** The subtitles the subtitle site (OpenSubtitles, through strem.io) lists for a title, as tracks through the proxy: no more than twelve in one language. */
-export async function listedSubtitles(get: typeof fetch, imdbId: string, season?: number, episode?: number): Promise<SubtitleTrack[]> {
+export async function listedSubtitles(get: typeof fetch, imdbId: string, season?: number, episode?: number, showTitle?: string): Promise<SubtitleTrack[]> {
   const endpoint =
     season && episode
       ? `https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${season}:${episode}.json`
       : `https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json`;
-  const subData = await getJson<{ subtitles?: Array<{ id: string; url: string; lang: string; subtitleFileName?: string }> }>(get, endpoint);
+  const subData = await getJson<{
+    subtitles?: Array<{
+      id: string;
+      url: string;
+      lang: string;
+      subtitleFileName?: string;
+      movieReleaseName?: string;
+      fpsMilli?: number;
+      season?: number;
+      episode?: number;
+    }>;
+  }>(get, endpoint);
   const rawList = subData?.subtitles ?? [];
+
+  const conflictingForeignTag = /[-._\s](?:heb|hebrew|ara|arabic|tur|turkish|pol|polish|por|brazilian|spa|esp|fre|fra|ger|deu|rus|ita|gre|ell|hun|cze|bul|srp|hrv|rum|ron)(?:\.(?:srt|vtt))?$/i;
+  const sePairRegex = /\bs0*(\d{1,2})\s*[.\-_]?\s*e0*(\d{1,3})\b|\b0*(\d{1,2})\s*x\s*0*(\d{1,3})\b/gi;
+  const ukTagRegex = /(?:^|[^a-z0-9])uk(?![a-z0-9])/i;
+  const usTagRegex = /(?:^|[^a-z0-9])usa?(?![a-z0-9])/i;
+
+  const filtered = rawList
+    .map((item) => {
+      const rawLang = (item.lang || "en").toLowerCase();
+      const normalizedLang = ["ro", "ron", "rum"].includes(rawLang) ? "ro" : (["en", "eng"].includes(rawLang) ? "en" : rawLang);
+      const releaseText = (item.subtitleFileName || item.movieReleaseName || "").trim();
+      return { item, rawLang, normalizedLang, releaseText };
+    })
+    .filter(({ item, rawLang, normalizedLang, releaseText }) => {
+      if (!item.url) return false;
+      if (season && episode) {
+        if (typeof item.season === "number" && item.season > 0 && item.season !== season) return false;
+        if (typeof item.episode === "number" && item.episode > 0 && item.episode !== episode) return false;
+        if (releaseText) {
+          const pairs = [...releaseText.matchAll(sePairRegex)];
+          if (pairs.length > 0) {
+            const anyMatch = pairs.some((m) => Number(m[1] ?? m[3]) === season && Number(m[2] ?? m[4]) === episode);
+            if (!anyMatch) return false;
+          }
+        }
+      }
+      if ((normalizedLang === "en" || rawLang === "eng") && releaseText && conflictingForeignTag.test(releaseText)) {
+        return false;
+      }
+      return true;
+    });
+
+  // Reject wrong UK vs US edition within each language when the opposite edition is also available
+  let countryFiltered = filtered;
+  if (showTitle) {
+    const wantsUk = ukTagRegex.test(showTitle);
+    const hasNonUk = new Set<string>();
+    const hasUk = new Set<string>();
+    for (const entry of filtered) {
+      if (ukTagRegex.test(entry.releaseText)) hasUk.add(entry.normalizedLang);
+      else hasNonUk.add(entry.normalizedLang);
+    }
+    countryFiltered = filtered.filter((entry) => {
+      if (!wantsUk && ukTagRegex.test(entry.releaseText)) {
+        if (season && episode) return false;
+        if (hasNonUk.has(entry.normalizedLang)) return false;
+      }
+      if (wantsUk && hasUk.has(entry.normalizedLang) && usTagRegex.test(entry.releaseText) && !ukTagRegex.test(entry.releaseText)) return false;
+      return true;
+    });
+  }
+
   // English (en, eng) and then Romanian (ro, ron, rum) at the top, so both are always included.
   // Within the same language, higher quality releases (Retail, WEB-DL, BluRay) come first.
-  const sortedSubs = [...rawList].sort((a, b) => {
-    const lA = normalizeLang(a.lang);
-    const lB = normalizeLang(b.lang);
-    const prioA = lA === "en" ? 0 : lA === "ro" ? 1 : 2;
-    const prioB = lB === "en" ? 0 : lB === "ro" ? 1 : 2;
+  const sortedSubs = [...countryFiltered].sort((a, b) => {
+    const prioA = a.normalizedLang === "en" ? 0 : a.normalizedLang === "ro" ? 1 : 2;
+    const prioB = b.normalizedLang === "en" ? 0 : b.normalizedLang === "ro" ? 1 : 2;
     if (prioA !== prioB) return prioA - prioB;
-    // (The twelve of a language that are kept are the ones the screens would turn on first: the same order as theirs, then the score.)
-    const rank = releaseRank(a.subtitleFileName ?? "") - releaseRank(b.subtitleFileName ?? "");
+    const rank = releaseRank(a.releaseText) - releaseRank(b.releaseText);
     if (rank !== 0) return rank;
-    return subtitleQualityScore(b.subtitleFileName) - subtitleQualityScore(a.subtitleFileName);
+    return subtitleQualityScore(b.releaseText, b.item.fpsMilli) - subtitleQualityScore(a.releaseText, a.item.fpsMilli);
   });
 
   const tracks: SubtitleTrack[] = [];
   const seenLangs = new Set<string>();
-  for (const item of sortedSubs) {
+  for (const { item, rawLang, normalizedLang, releaseText } of sortedSubs) {
     if (tracks.length >= MAX_SUBTITLES) break;
-    if (!item.url) continue;
-    const rawLang = (item.lang || "en").toLowerCase();
-    const normalizedLang = ["ro", "ron", "rum"].includes(rawLang) ? "ro" : (["en", "eng"].includes(rawLang) ? "en" : rawLang);
-    const count = [...seenLangs].filter((l) => l.startsWith(normalizedLang)).length;
+    const count = [...seenLangs].filter((l) => l.startsWith(`${normalizedLang}_`)).length;
     if (count >= 12) continue;
     seenLangs.add(`${normalizedLang}_${count}`);
 
     const langName = LANG_NAMES[rawLang] || LANG_NAMES[normalizedLang] || normalizedLang.toUpperCase();
-    let label = langName;
-    if (item.subtitleFileName) {
-      const clean = item.subtitleFileName.replace(/\.(srt|vtt)$/i, "").trim();
+    let label: string;
+    if (releaseText) {
+      const clean = releaseText.replace(/\.(srt|vtt)$/i, "").trim();
       label = count === 0 ? `${langName} · ${clean}` : `${langName} (${count + 1}) · ${clean}`;
-    } else if (count > 0) {
-      label = `${langName} (${count + 1})`;
+    } else {
+      label = count === 0 ? `${langName} · OpenSubtitles` : `${langName} (${count + 1}) · OpenSubtitles`;
     }
     tracks.push({
       id: tracks.length,
@@ -539,17 +723,94 @@ async function seasonPackSubtitles(ask: ExtrasAsk): Promise<SubtitleTrack[]> {
   return getFallbackSubtitleManager().getSubtitles({ title: ask.title, season: ask.season, episode: ask.episode, imdbId: ask.imdbId, tmdbId: ask.tmdbId });
 }
 
+async function movieFallbackSubtitles(ask: ExtrasAsk): Promise<SubtitleTrack[]> {
+  if (ask.isTv || !ask.imdbId) return [];
+  const { getFallbackSubtitleManager } = await import("../../subtitles/fallbackSubtitles");
+  return getFallbackSubtitleManager().getMovieSubtitles(ask.imdbId, ask.title);
+}
 
-/** The extras as the server looks for them: the subtitle site, the Romanian subtitle sites and the Romanian dub catalogue, all three at once. */
+/** Keyless multi-language TMDB VTT subtitle source (sub.vdrk.site). */
+export async function vdrkSubtitles(
+  get: typeof fetch,
+  tmdbId: string,
+  isTv: boolean,
+  season?: number,
+  episode?: number,
+): Promise<SubtitleTrack[]> {
+  const endpoint =
+    isTv && season && episode
+      ? `https://sub.vdrk.site/v2/tv/${encodeURIComponent(tmdbId)}/${season}/${episode}`
+      : `https://sub.vdrk.site/v2/movie/${encodeURIComponent(tmdbId)}`;
+  try {
+    const res = await get(endpoint, {
+      headers: { Accept: "application/json", "user-agent": UA },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as Array<{ label?: string; file?: string }>;
+    if (!Array.isArray(data)) return [];
+
+    const candidates: Array<{ lang: string; label: string; url: string }> = [];
+    const seenUrls = new Set<string>();
+    const perLangCount = new Map<string, number>();
+
+    for (const entry of data) {
+      if (!entry?.file || !entry?.label || !isHttpUrl(entry.file)) continue;
+      if (seenUrls.has(entry.file)) continue;
+      const baseWord = entry.label.split(/\s*[-–—(:]/)[0]?.trim() || entry.label.trim();
+      const code = normalizeLang(baseWord);
+      if (!code || !/^[a-z]{2}$/.test(code) || !languageName(code, "en")) continue;
+      const count = perLangCount.get(code) ?? 0;
+      if (count >= 2) continue;
+      seenUrls.add(entry.file);
+      perLangCount.set(code, count + 1);
+
+      const langName = LANG_NAMES[code] || languageName(code, "en") || code.toUpperCase();
+      const suffix = /\bsdh\b|\bhi\b/i.test(entry.label) ? " · SDH" : "";
+      const label = count === 0 ? `${langName}${suffix}` : `${langName} (${count + 1})${suffix}`;
+      candidates.push({
+        lang: code,
+        label: label.slice(0, 100),
+        url: `/api/proxy?url=${encodeURIComponent(entry.file)}&format=vtt`,
+      });
+    }
+
+    candidates.sort((a, b) => {
+      const pA = a.lang === "en" ? 0 : a.lang === "ro" ? 1 : 2;
+      const pB = b.lang === "en" ? 0 : b.lang === "ro" ? 1 : 2;
+      return pA - pB;
+    });
+
+    return candidates.slice(0, MAX_SUBTITLES).map((c, idx) => ({
+      id: 6000 + idx,
+      url: c.url,
+      label: c.label,
+      lang: c.lang,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/** The extras as the server looks for them: the subtitle site, VDRK/YTS/Gestdown, Romanian sites and the Romanian dub catalogue, all at once. */
 export const lookForExtras: ExtrasLookup = (ask, get) => ({
-  listed: (ask.imdbId ? listedSubtitles(get, ask.imdbId, ask.isTv ? ask.season : undefined, ask.isTv ? ask.episode : undefined) : Promise.resolve([]))
+  listed: (ask.imdbId
+    ? Promise.all([
+        listedSubtitles(get, ask.imdbId, ask.isTv ? ask.season : undefined, ask.isTv ? ask.episode : undefined, ask.title).catch((): SubtitleTrack[] => []),
+        vdrkSubtitles(get, ask.tmdbId, ask.isTv, ask.season, ask.episode).catch((): SubtitleTrack[] => []),
+      ]).then(([osListed, vdrkListed]) => [...vdrkListed, ...osListed])
+    : Promise.resolve([]))
     .catch((): SubtitleTrack[] => [])
     .then(async (listed) => {
-      const hasEn = listed.some((s) => s.lang === "en" || s.lang === "eng");
-      const hasRo = listed.some((s) => s.lang === "ro" || s.lang === "ron" || s.lang === "rum");
-      if (!hasEn || !hasRo || listed.length === 0) {
+      const hasGoodEn = listed.some((s) => (s.lang === "en" || s.lang === "eng") && releaseRank(s.label) <= 3);
+      const hasGoodRo = listed.some((s) => (s.lang === "ro" || s.lang === "ron" || s.lang === "rum") && releaseRank(s.label) <= 3);
+      if (ask.isTv && (!hasGoodEn || !hasGoodRo || listed.length === 0)) {
         const fallback = await seasonPackSubtitles(ask).catch((): SubtitleTrack[] => []);
         return [...listed, ...fallback];
+      }
+      if (!ask.isTv && ask.imdbId && (!hasGoodEn || !hasGoodRo)) {
+        const ytsSubs = await movieFallbackSubtitles(ask).catch((): SubtitleTrack[] => []);
+        return [...listed, ...ytsSubs];
       }
       return listed;
     }),
@@ -567,10 +828,24 @@ export const lookForExtras: ExtrasLookup = (ask, get) => ({
 /** What of the extras has come within `graceMs`: each that has not (or that failed) is as if it had found nothing. */
 async function extrasByThen(extras: Extras, graceMs: number): Promise<[SubtitleTrack[], SubtitleTrack[], AlternateSource | undefined]> {
   let timer: NodeJS.Timeout | undefined;
+  let doneEarly: (() => void) | undefined;
   const over = new Promise<void>((done) => {
+    doneEarly = done;
     timer = setTimeout(done, graceMs);
   });
   const byThen = <T>(value: Promise<T>, fallback: T): Promise<T> => Promise.race([value.catch(() => fallback), over.then(() => fallback)]);
+
+  // If listed subtitles arrive with both English and Romanian (or ample tracks), don't stall for external archive scrapers
+  void extras.listed
+    .then((tracks) => {
+      const hasEn = tracks.some((s) => s.lang === "en" || s.lang === "eng");
+      const hasRo = tracks.some((s) => s.lang === "ro" || s.lang === "ron" || s.lang === "rum");
+      if ((hasEn && hasRo) || tracks.length >= 8) {
+        setTimeout(() => doneEarly?.(), 100);
+      }
+    })
+    .catch(() => {});
+
   const began = performance.now();
   try {
     return await Promise.all([byThen(extras.listed, []), byThen(extras.romanian, []), byThen(extras.dub, undefined)]);
@@ -649,6 +924,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
   const extras = options.extras ?? lookForExtras;
   const extrasGraceMs = options.extrasGraceMs ?? EXTRAS_GRACE_MS;
   const resolverProbeCache = new Map<string, ProbeRecord>();
+  const tmdbTitleCache = new Map<string, { data: TmdbTitle; isTv?: boolean }>();
   const fetchJson = <T = Record<string, unknown>>(url: string, headers: Record<string, string> = {}): Promise<T> => getJson<T>(get, url, headers);
   const fetchText = (url: string, headers: Record<string, string> = {}): Promise<string> => getText(get, url, headers);
   return {
@@ -681,6 +957,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         url.searchParams.get("type") === "tv"
       );
       let contentType = isTv ? "tv" : "movie";
+      const isKino = url.hostname.includes("filmpire.sc") || url.hostname.includes("kino4tv.com") || url.hostname.includes("24-7.ro");
 
       // 2. Fetch metadata from TMDB
       let title = "Filmpire Video";
@@ -692,23 +969,31 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       let animated: boolean | undefined;
       let originalLang: string | undefined;
       try {
-        const tmdbUrl = (cType: string) =>
-          `https://api.themoviedb.org/3/${cType}/${id}?append_to_response=external_ids&api_key=${FILMPIRE_TMDB_API_KEY}`;
-        let tmdbData: TmdbTitle;
-        try {
-          tmdbData = await fetchJson<TmdbTitle>(tmdbUrl(contentType));
-        } catch (initialErr) {
-          const is404 = (initialErr as { status?: number })?.status === 404 || String(initialErr).includes("HTTP 404");
-          const isExplicitMovie = url.pathname.includes("/movie") || url.searchParams.get("type") === "movie";
-          if (!isTv && is404 && !isExplicitMovie) {
-            tmdbData = await fetchJson<TmdbTitle>(tmdbUrl("tv"));
-            isTv = true;
-            contentType = "tv";
-            s = s || "1";
-            e = e || "1";
-          } else {
-            throw initialErr;
+        const cached = tmdbTitleCache.get(id);
+        let tmdbData: TmdbTitle | undefined = cached?.data;
+        if (cached?.isTv !== undefined && cached.isTv !== isTv) {
+          isTv = cached.isTv;
+          contentType = isTv ? "tv" : "movie";
+        }
+        if (!tmdbData) {
+          const tmdbUrl = (cType: string) =>
+            `https://api.themoviedb.org/3/${cType}/${id}?append_to_response=external_ids&api_key=${FILMPIRE_TMDB_API_KEY}`;
+          try {
+            tmdbData = await fetchJson<TmdbTitle>(tmdbUrl(contentType));
+          } catch (initialErr) {
+            const is404 = (initialErr as { status?: number })?.status === 404 || String(initialErr).includes("HTTP 404");
+            const isExplicitMovie = url.pathname.includes("/movie") || url.searchParams.get("type") === "movie";
+            if (!isTv && is404 && !isExplicitMovie) {
+              tmdbData = await fetchJson<TmdbTitle>(tmdbUrl("tv"));
+              isTv = true;
+              contentType = "tv";
+              s = s || "1";
+              e = e || "1";
+            } else {
+              throw initialErr;
+            }
           }
+          if (tmdbData) remember(tmdbTitleCache, id, { data: tmdbData, isTv }, 500);
         }
         if (tmdbData.title || tmdbData.name) {
           rawShowTitle = tmdbData.title || tmdbData.name;
@@ -857,7 +1142,11 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             if (explicitNum) return Number(explicitNum[1]);
             if (/\bsecond\s*season\b/i.test(t)) return 2;
             if (/\b(?:third\s*season|culling\s*game)\b/i.test(t)) return 3;
-            if (/\b(?:fourth\s*season|final\s*season)\b/i.test(t)) return 4;
+            if (/\bfourth\s*season\b/i.test(t)) return 4;
+            if (/\bfinal\s*season\b|\bthe\s+final\b/i.test(t)) {
+              const maxS = validTmdbSeasons.length > 0 ? Math.max(...validTmdbSeasons.map((sn) => sn.season_number ?? 0)) : 0;
+              return maxS >= 2 ? maxS : 4;
+            }
             if (/\bfifth\s*season\b/i.test(t)) return 5;
             if (/\b(?:movie|film|special|ova)\b/i.test(t) || /\b0\b/.test(t)) return 0;
             return 1;
@@ -968,17 +1257,16 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
 
               const results: Array<{ title: string; url: string }> = [];
               const seenUrls = new Set<string>();
-              for (const query of searchQueries) {
-                try {
-                  const found = await ah.search(query);
-                  for (const item of found) {
-                    if (!seenUrls.has(item.url)) {
-                      seenUrls.add(item.url);
-                      results.push(item);
-                    }
+              const queryList = Array.from(searchQueries);
+              const searchSets = await Promise.all(
+                queryList.map((query) => ah.search!(query).catch(() => []))
+              );
+              for (const found of searchSets) {
+                for (const item of found) {
+                  if (!seenUrls.has(item.url)) {
+                    seenUrls.add(item.url);
+                    results.push(item);
                   }
-                } catch {
-                  // Ignore
                 }
               }
 
@@ -1057,23 +1345,118 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             }
           };
 
-          // 2. Try HiAnime / ZokoAnime
+          // 2. Try HiAnime / ZokoAnime (ARM -> direct ZokoAnime MAL fast path first, then HiAnime search)
           const tryHiAnime = async (): Promise<ResolveResult | null> => {
             try {
-              const { searchHiAnime, getHiAnimeAiredTime, getHiAnimeEpisodes, resolveHiAnimeEpisodeStream } = await import("../../library/hianime");
-              const hiResults: Array<{ title: string; href: string; id: string }> = [];
-              const seenHiIds = new Set<string>();
-              for (const query of searchQueries) {
-                try {
-                  const found = await searchHiAnime(query, get);
-                  for (const item of found) {
-                    if (!seenHiIds.has(item.id)) {
-                      seenHiIds.add(item.id);
-                      hiResults.push(item);
+              const {
+                getHiAnimeAiredTime,
+                getHiAnimeEpisodes,
+                lookupArmMalIds,
+                resolveHiAnimeEpisodeStream,
+                resolveZokoDirectMal,
+                searchHiAnime,
+              } = await import("../../library/hianime");
+
+              const prefAudio = url.searchParams.get("audio") || (url.searchParams.get("mode") === "dub" ? "eng" : undefined);
+              const hiMode: "sub" | "dub" = prefAudio === "eng" ? "dub" : "sub";
+
+              const buildHiAnimeResult = async (resolved: Awaited<ReturnType<typeof resolveHiAnimeEpisodeStream>>): Promise<ResolveResult | null> => {
+                if (!resolved) return null;
+                const proxiedUrl = streamAddress(resolved.stream.src, resolved.embedUrl, process.env, false);
+                const hiSubs: SubtitleTrack[] = resolved.stream.subtitles.map((sub, idx) => ({
+                  id: idx,
+                  url: `/api/proxy?url=${encodeURIComponent(sub.src)}&format=vtt`,
+                  label: (sub.label || sub.lang).slice(0, 100),
+                  lang: normalizeLang(sub.lang) || "en",
+                }));
+
+                pendingExtras ??= askExtras(tmdbImdbId);
+                const [listed, roSubs] = pendingExtras
+                  ? await extrasByThen(pendingExtras, hiSubs.length > 0 ? Math.min(extrasGraceMs, 300) : extrasGraceMs)
+                  : [[], []];
+
+                const subList = finalSubtitles([...roSubs, ...hiSubs, ...listed]);
+
+                const primaryLabel = resolved.type === "dub" ? "English Dub" : "Japanese (Sub)";
+                const alternates: AlternateSource[] = [];
+                if (resolved.alternate) {
+                  const altLabel = resolved.alternate.type === "dub" ? "English Dub" : "Japanese (Sub)";
+                  alternates.push({
+                    label: altLabel,
+                    stream: {
+                      url: streamAddress(resolved.alternate.stream.src, resolved.alternate.embedUrl, process.env, false),
+                      type: "hls",
+                      directUrl: resolved.alternate.stream.src,
+                    },
+                    ...(resolved.alternate.type === "sub" && subList ? { subtitles: subList } : {}),
+                  });
+                } else if (resolved.altDubStream) {
+                  alternates.push({
+                    label: "English Dub",
+                    stream: {
+                      url: streamAddress(resolved.altDubStream.stream.src, resolved.altDubStream.embedUrl, process.env, false),
+                      type: "hls",
+                      directUrl: resolved.altDubStream.stream.src,
+                    },
+                  });
+                }
+
+                return {
+                  status: "success",
+                  resolver: "filmpire",
+                  media: {
+                    title,
+                    sourceLabel: alternates.length > 0 ? primaryLabel : undefined,
+                    stream: {
+                      url: proxiedUrl,
+                      type: "hls",
+                      directUrl: resolved.stream.src,
+                    },
+                    ...(subList ? { subtitles: subList } : {}),
+                    ...(alternates.length > 0 ? { alternates } : {}),
+                    // (HiAnime's own times for its own stream, the main one: the player takes them over AniSkip's, and only while it plays this stream.)
+                    ...sourceSkipTimes(resolved.stream.skip),
+                    page: url.href,
+                    ...(isTv ? { series: seriesAt(targetSeason, targetEpisode) } : {}),
+                  },
+                };
+              };
+
+              // Direct ARM (TMDB -> MAL) + ZokoAnime MAL fast path (~150-300 ms, bypasses HiAnime search/episodes/servers hops)
+              try {
+                const arm = await lookupArmMalIds(id, { isTv, season: targetSeason, fetcher: get });
+                if (arm.malIds.length >= 1) {
+                  const directEp = !isTv
+                    ? 1
+                    : arm.seasonMatched
+                      ? targetEpisode
+                      : arm.malIds.length === 1
+                        ? (targetSeason === 1 ? targetEpisode : absoluteEpisode)
+                        : undefined;
+                  if (directEp !== undefined) {
+                    const directResolved = await resolveZokoDirectMal(arm.malIds[0]!, directEp, { mode: hiMode, fetcher: get });
+                    if (directResolved) {
+                      const directResult = await buildHiAnimeResult(directResolved);
+                      if (directResult) return directResult;
                     }
                   }
-                } catch {
-                  // Ignore
+                }
+              } catch {
+                // ignore ARM/direct-Zoko failure and fall back to HiAnime catalog search
+              }
+
+              const hiResults: Array<{ title: string; href: string; id: string }> = [];
+              const seenHiIds = new Set<string>();
+              const queryList = Array.from(searchQueries);
+              const searchSets = await Promise.all(
+                queryList.map((query) => searchHiAnime(query, get).catch(() => []))
+              );
+              for (const found of searchSets) {
+                for (const item of found) {
+                  if (!seenHiIds.has(item.id)) {
+                    seenHiIds.add(item.id);
+                    hiResults.push(item);
+                  }
                 }
               }
               if (hiResults.length === 0) return null;
@@ -1194,70 +1577,8 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
               }
               if (!targetEp) return null;
 
-              const prefAudio = url.searchParams.get("audio") || (url.searchParams.get("mode") === "dub" ? "eng" : undefined);
-              const hiMode: "sub" | "dub" = prefAudio === "eng" ? "dub" : "sub";
-
               const resolved = await resolveHiAnimeEpisodeStream(hiMatched.id, targetEp.num, { mode: hiMode, fetcher: get });
-              if (!resolved) return null;
-
-              const proxiedUrl = streamAddress(resolved.stream.src, resolved.embedUrl, process.env, false);
-              const hiSubs: SubtitleTrack[] = resolved.stream.subtitles.map((sub, idx) => ({
-                id: idx,
-                url: `/api/proxy?url=${encodeURIComponent(sub.src)}&format=vtt`,
-                label: (sub.label || sub.lang).slice(0, 100),
-                lang: normalizeLang(sub.lang) || "en",
-              }));
-
-              pendingExtras ??= askExtras(tmdbImdbId);
-              const [listed, roSubs] = pendingExtras
-                ? await extrasByThen(pendingExtras, extrasGraceMs)
-                : [[], []];
-
-              const subList = finalSubtitles([...roSubs, ...hiSubs, ...listed]);
-
-              const primaryLabel = resolved.type === "dub" ? "English Dub" : "Japanese (Sub)";
-              const alternates: AlternateSource[] = [];
-              if (resolved.alternate) {
-                const altLabel = resolved.alternate.type === "dub" ? "English Dub" : "Japanese (Sub)";
-                alternates.push({
-                  label: altLabel,
-                  stream: {
-                    url: streamAddress(resolved.alternate.stream.src, resolved.alternate.embedUrl, process.env, false),
-                    type: "hls",
-                    directUrl: resolved.alternate.stream.src,
-                  },
-                  ...(resolved.alternate.type === "sub" && subList ? { subtitles: subList } : {}),
-                });
-              } else if (resolved.altDubStream) {
-                alternates.push({
-                  label: "English Dub",
-                  stream: {
-                    url: streamAddress(resolved.altDubStream.stream.src, resolved.altDubStream.embedUrl, process.env, false),
-                    type: "hls",
-                    directUrl: resolved.altDubStream.stream.src,
-                  },
-                });
-              }
-
-              return {
-                status: "success",
-                resolver: "filmpire",
-                media: {
-                  title,
-                  sourceLabel: alternates.length > 0 ? primaryLabel : undefined,
-                  stream: {
-                    url: proxiedUrl,
-                    type: "hls",
-                    directUrl: resolved.stream.src,
-                  },
-                  ...(subList ? { subtitles: subList } : {}),
-                  ...(alternates.length > 0 ? { alternates } : {}),
-                  // (HiAnime's own times for its own stream, the main one: the player takes them over AniSkip's, and only while it plays this stream.)
-                  ...sourceSkipTimes(resolved.stream.skip),
-                  page: url.href,
-                  ...(isTv ? { series: seriesAt(targetSeason, targetEpisode) } : {}),
-                },
-              };
+              return await buildHiAnimeResult(resolved);
             } catch {
               return null;
             }
@@ -1283,7 +1604,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         const imdbId = tmdbImdbId;
         pendingExtras ??= askExtras(imdbId);
         const [listed, roSubs, dub] = pendingExtras
-          ? await extrasByThen(pendingExtras, extrasGraceMs)
+          ? await extrasByThen(pendingExtras, vx.subtitles.length > 0 ? Math.min(extrasGraceMs, 300) : extrasGraceMs)
           : [[], [], undefined];
         const subList = finalSubtitles([...roSubs, ...vx.subtitles, ...listed]);
 
@@ -1317,7 +1638,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         const imdbId = tmdbImdbId;
         pendingExtras ??= askExtras(imdbId);
         const [listed, roSubs, dub] = pendingExtras
-          ? await extrasByThen(pendingExtras, extrasGraceMs)
+          ? await extrasByThen(pendingExtras, (vl.captions?.length ?? 0) > 0 ? Math.min(extrasGraceMs, 300) : extrasGraceMs)
           : [[], [], undefined];
 
         const vlSubs: SubtitleTrack[] = (vl.captions || []).map((c, i) => {
@@ -1347,7 +1668,8 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           subtitles: subList,
         }));
 
-        if (rawShowTitle && isTv && alternates.length < 2) {
+        const isJaOrZh = !originalLang || originalLang === "ja" || originalLang === "zh" || sectionHint === "anime";
+        if (rawShowTitle && isTv && alternates.length < 2 && isJaOrZh) {
           try {
             const altAnime = await fallbackAnime();
             if (altAnime?.status === "success") {
@@ -1363,10 +1685,11 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
 
         // For hotlink-sensitive bcdnxw streams or H.265/HEVC MP4s, also attach VixSrc (H.264 HLS) as a backup server
         // so browsers without HEVC or relays blocked by bcdnxw can seamlessly switch servers.
-        const needsVixBackup = /bcdnxw\.hakunaymatata\.com|\/h265\//i.test(primary.url);
+        const allHevc = vl.qualities.length > 0 && vl.qualities.every((q) => /hevc|h265|h\.265/i.test(q.codec || ""));
+        const needsVixBackup = /bcdnxw\.hakunaymatata\.com|\/h265\//i.test(primary.url) || allHevc;
         if (needsVixBackup) {
           try {
-            const vx = await resolveVixSrcStream(get, id, isTv, reqS, reqE, 2500);
+            const vx = await resolveVixSrcStream(get, id, isTv, reqS, reqE, 2500, originalLang);
             if (vx) {
               alternates.push({
                 label: "Server 2 (VixSrc)",
@@ -1405,19 +1728,41 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         };
       };
 
-      const fallbackStreams = async (): Promise<ResolveResult | null> => {
+      const isAnime = Boolean(
+        originalLang === "ja" ||
+        originalLang === "zh" ||
+        sectionHint === "anime" ||
+        (animated === true && (originalLang === "ja" || originalLang === "zh" || originalLang === "ko")) ||
+        url.searchParams.get("category")?.match(/anime/i)
+      );
+
+      const getPlayerSeasonEpisode = async (): Promise<[string | null, string | null]> => {
         // For synthetic 24-cut parts of a single-season TMDB show, map ?s=k&e=n back to TMDB's season 1 absolute episode for players.
         const partMap = await getSingleSeasonPartMapping();
-        const playerS = partMap && !partMap.cutByProvider ? "1" : s;
-        const playerE = partMap && !partMap.cutByProvider ? String(partMap.absoluteEpisode) : e;
+        return [
+          partMap && !partMap.cutByProvider ? "1" : s,
+          partMap && !partMap.cutByProvider ? String(partMap.absoluteEpisode) : e,
+        ];
+      };
 
-        const isAnime = Boolean(
-          originalLang === "ja" ||
-          originalLang === "zh" ||
-          sectionHint === "anime" ||
-          (animated === true && (originalLang === "ja" || originalLang === "zh" || originalLang === "ko")) ||
-          url.searchParams.get("category")?.match(/anime/i)
-        );
+      let vidlinkPromise: Promise<VidLinkResolvedStream | null> | undefined;
+      const runVidLink = (timeoutMs = 3000): Promise<VidLinkResolvedStream | null> => {
+        vidlinkPromise ??= getPlayerSeasonEpisode()
+          .then(([playerS, playerE]) => resolveVidLinkStream(get, id, isTv, playerS, playerE, timeoutMs))
+          .catch(() => null);
+        return vidlinkPromise;
+      };
+
+      let vixPromise: Promise<VixSrcResolvedStream | null> | undefined;
+      const runVixSrc = (timeoutMs = 3000): Promise<VixSrcResolvedStream | null> => {
+        vixPromise ??= getPlayerSeasonEpisode()
+          .then(([playerS, playerE]) => resolveVixSrcStream(get, id, isTv, playerS, playerE, timeoutMs, originalLang))
+          .catch(() => null);
+        return vixPromise;
+      };
+
+      const fallbackStreams = async (): Promise<ResolveResult | null> => {
+        const [playerS, playerE] = await getPlayerSeasonEpisode();
 
         if (isAnime) {
           // Priority #1 for Anime: HiAnime / ZokoAnime (1080p master HLS, embedded subtitles, skip times)
@@ -1430,7 +1775,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
 
           // Priority #2 for Anime: VidLink fallback
           try {
-            const vl = await resolveVidLinkStream(get, id, isTv, playerS, playerE, VIDLINK_ANIME_TIMEOUT_MS);
+            const vl = await runVidLink(VIDLINK_ANIME_TIMEOUT_MS);
             if (vl) return await buildVidLinkResult(vl, playerS, playerE);
           } catch {
             // ignore
@@ -1447,24 +1792,24 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           return null;
         }
 
-        // Priority #1 for Western Movies & Series: VidLink
+        // Priority #1 for Western Movies & Series: VidLink (memoized)
         try {
-          const vl = await resolveVidLinkStream(get, id, isTv, playerS, playerE);
+          const vl = await runVidLink(3000);
           if (vl) return await buildVidLinkResult(vl, playerS, playerE);
         } catch {
           // ignore
         }
 
-        // Priority #2 for Western Movies & Series: VixSrc
+        // Priority #2 for Western Movies & Series: VixSrc (already in parallel when Screenfetch4 was attempted)
         try {
-          const vx = await resolveVixSrcStream(get, id, isTv, playerS, playerE);
+          const vx = await runVixSrc(3000);
           if (vx) return await buildVixSrcResult(vx);
         } catch {
           // ignore
         }
 
-        // Secondary fallback for animated titles
-        if (animated === true) {
+        // Secondary fallback only for anime-language titles
+        if (animated === true && (!originalLang || originalLang === "ja" || originalLang === "zh" || sectionHint === "anime")) {
           try {
             const alt = await fallbackAnime();
             if (alt && alt.status === "success") return alt;
@@ -1483,11 +1828,19 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       };
 
       // Special-case titles and fast-path resolution:
-      // For all Kino titles (filmpire.sc), cartoons, anime, and clean-release titles (1400837):
-      // Resolve immediately via fast providers (HiAnime for anime, VidLink & VixSrc for Western content), bypassing slow 15s upstream retries
-      if (id === "1400837" || isAnimeOrCartoon) {
+      // For anime: resolve immediately via HiAnime -> VidLink -> AnimeHeaven before slow Screenfetch4 retries.
+      // For Kino Western titles/cartoons: try fast VidLink first; if it misses, race VixSrc in parallel with Screenfetch4
+      // so Screenfetch4 (100% coverage, 1080p original audio) wins as primary while VixSrc attaches as Server 2 (or rescues failures).
+      if (isAnime) {
         const fastResult = await runFallback();
         if (fastResult) return fastResult;
+      } else if (id === "1400837" || isAnimeOrCartoon || isKino) {
+        const vl = await runVidLink(3000);
+        if (vl) {
+          const [playerS, playerE] = await getPlayerSeasonEpisode();
+          return await buildVidLinkResult(vl, playerS, playerE);
+        }
+        runVixSrc(3000);
       }
 
       // 3. Request embed player from screenfetch4 / vidsrc
@@ -1558,6 +1911,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       let streamApiUrl: string;
       let playerHtml = "";
       let seriesInfo: SeriesInfo | undefined;
+      let tvMetaPromise: Promise<{ seriesInfo: SeriesInfo; epsTitle?: string }> | undefined;
       let playerConfig: { api?: string; apiToken: string; mediaType?: string; streamBase?: string } | undefined;
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -1600,19 +1954,32 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           const streamBase = (config.streamBase || config.api || "").replace(/\\u0026/g, "&");
           streamApiUrl = `${streamBase}&season=${encodeURIComponent(targetSeason)}&episode=${encodeURIComponent(targetEpisode)}&stream_urls&api_token=${config.apiToken}`;
 
-          // Fetch full seasons and episodes map for series navigation & next episode resolution
-          try {
-            const epsJson = await fetchJson<{ data?: { title?: string; eps?: Record<string, string[] | number[]> } }>(
-              `${streamBase}&api_token=${config.apiToken}`,
-              { referer: playerUrl },
-            );
-            if (epsJson.data?.title && title === "Filmpire Video") {
-              title = `${epsJson.data.title} · S${targetSeason} E${targetEpisode}`;
+          // Kick off seasons/episodes map and TMDB episode names in parallel with Step 6 stream API & WASM decryption
+          const currS = Number(targetSeason);
+          const currE = Number(targetEpisode);
+          tvMetaPromise = (async () => {
+            const [epsJson, tmdbSeason] = await Promise.all([
+              fetchJson<{ data?: { title?: string; eps?: Record<string, string[] | number[]> } }>(
+                `${streamBase}&api_token=${config.apiToken}`,
+                { referer: playerUrl },
+              ).catch(() => null),
+              fetchJson<{ episodes?: Array<{ episode_number?: number; name?: string }> }>(
+                `https://api.themoviedb.org/3/tv/${id}/season/${currS}?api_key=${FILMPIRE_TMDB_API_KEY}`,
+              ).catch(() => null),
+            ]);
+
+            const tmdbNames = new Map<number, string>();
+            if (tmdbSeason?.episodes) {
+              for (const ep of tmdbSeason.episodes) {
+                if (ep.episode_number && ep.name) {
+                  tmdbNames.set(ep.episode_number, ep.name);
+                }
+              }
             }
-            const epsMap = epsJson.data?.eps;
+
+            const epsTitle = epsJson?.data?.title;
+            const epsMap = epsJson?.data?.eps;
             if (epsMap) {
-              const currS = Number(targetSeason);
-              const currE = Number(targetEpisode);
               const seasonNums = Object.keys(epsMap).map(Number).filter((n) => !isNaN(n)).sort((a, b) => a - b);
               let nextS: number | undefined;
               let nextE: number | undefined;
@@ -1636,23 +2003,6 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
                 }
               }
 
-              // Fetch episode names from TMDB for current season if available
-              const tmdbNames = new Map<number, string>();
-              try {
-                const tmdbSeason = await fetchJson<{ episodes?: Array<{ episode_number?: number; name?: string }> }>(
-                  `https://api.themoviedb.org/3/tv/${id}/season/${currS}?api_key=${FILMPIRE_TMDB_API_KEY}`,
-                );
-                if (tmdbSeason.episodes) {
-                  for (const ep of tmdbSeason.episodes) {
-                    if (ep.episode_number && ep.name) {
-                      tmdbNames.set(ep.episode_number, ep.name);
-                    }
-                  }
-                }
-              } catch {
-                // Non-fatal if TMDB season lookup fails
-              }
-
               const allEpisodes: EpisodeRef[] = [];
               for (const sNum of seasonNums) {
                 const epNums = (epsMap[String(sNum)] || []).map(Number).filter((n) => !isNaN(n)).sort((a, b) => a - b);
@@ -1674,34 +2024,36 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
                 ? (nextS === currS && tmdbNames.has(nextE) ? tmdbNames.get(nextE) : `S${nextS}:E${nextE}`)
                 : undefined;
 
-              seriesInfo = {
-                season: currS,
-                episode: currE,
-                next: nextS !== undefined && nextE !== undefined ? {
-                  season: nextS,
-                  episode: nextE,
-                  url: `https://filmpire.sc/watch/${id}?s=${nextS}&e=${nextE}`,
-                  title: nextTitle,
-                } : undefined,
-                episodes: allEpisodes.length > 0 ? allEpisodes : undefined,
+              return {
+                epsTitle,
+                seriesInfo: {
+                  season: currS,
+                  episode: currE,
+                  next: nextS !== undefined && nextE !== undefined ? {
+                    season: nextS,
+                    episode: nextE,
+                    url: `https://filmpire.sc/watch/${id}?s=${nextS}&e=${nextE}`,
+                    title: nextTitle,
+                  } : undefined,
+                  episodes: allEpisodes.length > 0 ? allEpisodes : undefined,
+                },
               };
             }
-          } catch {
-            // Non-fatal if eps map fails
-          }
 
-          if (!seriesInfo) {
-            seriesInfo = {
-              season: Number(targetSeason),
-              episode: Number(targetEpisode),
-              next: {
-                season: Number(targetSeason),
-                episode: Number(targetEpisode) + 1,
-                url: `https://filmpire.sc/watch/${id}?s=${targetSeason}&e=${Number(targetEpisode) + 1}`,
-                title: `S${targetSeason}:E${Number(targetEpisode) + 1}`,
+            return {
+              epsTitle,
+              seriesInfo: {
+                season: currS,
+                episode: currE,
+                next: {
+                  season: currS,
+                  episode: currE + 1,
+                  url: `https://filmpire.sc/watch/${id}?s=${currS}&e=${currE + 1}`,
+                  title: `S${currS}:E${currE + 1}`,
+                },
               },
             };
-          }
+          })();
         } else {
           const cleanApi = (config.api || "").replace(/\\u0026/g, "&");
           streamApiUrl = `${cleanApi}&api_token=${config.apiToken}`;
@@ -1735,18 +2087,24 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           vs?: { wasm_url?: string };
         }>(streamApiUrl, { referer: playerUrl });
 
+        apiImdbId = apiData.data?.imdb_id;
+        const raw = apiData.data?.stream_urls;
+        const decryptPromise = typeof raw === "string" && apiData.vs?.wasm_url
+          ? decryptWasm(get, raw, apiData.vs.wasm_url, playerUrl)
+          : Promise.resolve(Array.isArray(raw) ? raw.filter((u): u is string => typeof u === "string" && isHttpUrl(u)) : []);
+
+        const [decryptedUrls, tvMeta] = await Promise.all([decryptPromise, tvMetaPromise ?? Promise.resolve(undefined)]);
+        if (tvMeta) {
+          seriesInfo = tvMeta.seriesInfo;
+          if (tvMeta.epsTitle && title === "Filmpire Video") {
+            title = `${tvMeta.epsTitle} · S${s || "1"} E${e || "1"}`;
+          }
+        }
         if (apiData.data?.title && (title === "Filmpire Video" || !title)) {
           title = apiData.data.title;
           if (seriesInfo) title += ` · S${seriesInfo.season} E${seriesInfo.episode}`;
         }
-        apiImdbId = apiData.data?.imdb_id;
-        const raw = apiData.data?.stream_urls;
-        if (typeof raw === "string" && apiData.vs?.wasm_url) {
-          streamUrls = await decryptWasm(get, raw, apiData.vs.wasm_url, playerUrl);
-        } else if (Array.isArray(raw)) {
-          streamUrls = raw.filter((u): u is string => typeof u === "string" && isHttpUrl(u));
-        }
-        streamUrls = streamUrls.slice(0, MAX_STREAMS);
+        streamUrls = decryptedUrls.slice(0, MAX_STREAMS);
 
         const rawSubs =
           apiData.data?.subtitles ||
@@ -1822,17 +2180,38 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       const resolvedBaseSubs = finalSubtitles([...romanian, ...subtitles, ...listed]);
       subtitles = resolvedBaseSubs ?? [];
 
-      // 7. Request host token with cache & fallback across streams
+      // 7. Request host tokens in parallel with cache across all stream origins
       let chosenStream = streamUrls[0]!;
       let chosenToken = "";
       // The dedicated relay obtains its own IP-bound token. A website-issued token cannot authorize another machine's media requests.
       const relayOwnsToken = Boolean(process.env.EDGE_STREAM_PROXY_URL?.trim() && process.env.EDGE_STREAM_PROXY_KEY);
+      const tokenByOrigin = new Map<string, string>();
 
       if (!relayOwnsToken) {
+        const uniqueOrigins: string[] = [];
+        const seenOrigins = new Set<string>();
         for (const sUrl of streamUrls) {
           try {
             const origin = new URL(sUrl).origin;
-            const tok = await getHostToken(get, origin, playerUrl, playerConfig?.apiToken);
+            if (!seenOrigins.has(origin)) {
+              seenOrigins.add(origin);
+              uniqueOrigins.push(origin);
+            }
+          } catch {
+            // ignore invalid stream URL
+          }
+        }
+        const settledTokens = await Promise.allSettled(
+          uniqueOrigins.map(async (origin) => [origin, await getHostToken(get, origin, playerUrl, playerConfig?.apiToken)] as const),
+        );
+        for (const item of settledTokens) {
+          if (item.status === "fulfilled" && item.value[1]) {
+            tokenByOrigin.set(item.value[0], item.value[1]);
+          }
+        }
+        for (const sUrl of streamUrls) {
+          try {
+            const tok = tokenByOrigin.get(new URL(sUrl).origin);
             if (tok) {
               chosenStream = sUrl;
               chosenToken = tok;
@@ -1866,7 +2245,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         try {
           const origin = new URL(sUrl).origin;
           const hostName = new URL(sUrl).hostname.split(".")[0] || "Server";
-          const altToken = relayOwnsToken ? "" : await getHostToken(get, origin, playerUrl, playerConfig?.apiToken);
+          const altToken = relayOwnsToken ? "" : (tokenByOrigin.get(origin) || "");
           const altDelim = sUrl.includes("?") ? "&" : "?";
           const altFinalUrl = altToken
             ? `${sUrl}${altDelim}token=${encodeURIComponent(altToken)}&bypass_localize=true`
@@ -1885,13 +2264,36 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         }
       }
 
-      if (rawShowTitle && isTv && alternates.length < 4) {
+      const isJaOrZhScreenfetch = !originalLang || originalLang === "ja" || originalLang === "zh" || sectionHint === "anime";
+      if (rawShowTitle && isTv && alternates.length < 4 && isJaOrZhScreenfetch) {
         try {
           const altAnime = await fallbackAnime();
           if (altAnime?.status === "success") {
             alternates.push({
               label: `Server ${alternates.length + 2} (AnimeHeaven)`.slice(0, 60),
               stream: altAnime.media.stream,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (vixPromise && alternates.length < MAX_ALTERNATES) {
+        try {
+          const vx = await Promise.race([
+            vixPromise,
+            new Promise<null>((r) => setTimeout(() => r(null), 250)),
+          ]);
+          if (vx) {
+            alternates.push({
+              label: `Server ${alternates.length + 2} (VixSrc)`.slice(0, 60),
+              stream: {
+                url: streamAddress(vx.streamUrl, vx.embedUrl, process.env, false),
+                type: "hls",
+                directUrl: vx.streamUrl,
+              },
+              ...(subtitles.length > 0 ? { subtitles } : vx.subtitles.length > 0 ? { subtitles: vx.subtitles } : {}),
             });
           }
         } catch {

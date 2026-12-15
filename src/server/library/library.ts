@@ -1,10 +1,10 @@
-import { CLOSEST_MAX, guessesFor, normalizeQuery, rankByQuery, spelledOut, TitleIndex, titleLink, withoutNoise, type EpisodeDetail, type Library, type LibraryItem, type LibraryRow, type LibrarySection, type TitleAbout } from "../../shared";
+import { CLOSEST_MAX, guessesFor, mergeItemAliases, normalizeQuery, rankByQuery, spelledOut, TitleIndex, titleLink, withoutNoise, type EpisodeDetail, type Library, type LibraryItem, type LibraryRow, type LibrarySection, type NameLanguage, type TitleAbout } from "../../shared";
 
 export interface LibrarySource {
   id: string;
   name: string;
   load(): Promise<LibraryRow[]>;
-  search?(query: string): Promise<LibraryItem[]>;
+  search?(query: string, lang?: NameLanguage, fallbackLang?: NameLanguage): Promise<LibraryItem[]>;
   similar?(link: string): Promise<LibraryItem[]>;
   about?(link: string): Promise<TitleAbout | null>;
   title?(id: string): Promise<LibraryItem | null>;
@@ -23,7 +23,7 @@ export interface SearchAnswer {
 
 export interface LibraryService {
   get(): Promise<Library>;
-  search(query: string): Promise<SearchAnswer>;
+  search(query: string, lang?: NameLanguage, fallbackLang?: NameLanguage): Promise<SearchAnswer>;
   rows(section: LibrarySection | undefined, cursor: number): Promise<{ rows: LibraryRow[]; next: number | null }>;
   more(rowId: string, page: number): Promise<{ items: LibraryItem[]; last: boolean }>;
   similar(link: string): Promise<LibraryItem[]>;
@@ -220,20 +220,26 @@ export function createLibrary(options: LibraryOptions): LibraryService {
         updatedAt: collected.length > 0 ? Math.min(...collected.map((entry) => entry.collectedAt)) : 0,
       };
     },
-    async search(query: string) {
+    async search(query: string, lang?: NameLanguage, fallbackLang?: NameLanguage) {
       const text = spelledOut(query.slice(0, MAX_QUERY_LENGTH));
       if (!normalizeQuery(text)) return { items: [], exact: 0 };
       const quiet = withoutNoise(text);
       const noisy = quiet !== normalizeQuery(text);
 
       const seen = new Set<string>();
+      const tookAt = new Map<string, { list: LibraryItem[]; idx: number }>();
       const seenTitles = new Map<string, Array<{ year?: number }>>();
       const exact: LibraryItem[] = [];
       const closest: LibraryItem[] = [];
       const take = (items: LibraryItem[], into = exact) => {
         for (const item of items) {
           const key = canonicalItemKey(item);
-          if (seen.has(key) || !listed(item, true) || (item.image !== undefined && item.image.trim() === "")) continue;
+          if (seen.has(key)) {
+            const where = tookAt.get(key);
+            if (where) where.list[where.idx] = mergeItemAliases(where.list[where.idx]!, item);
+            continue;
+          }
+          if (!listed(item, true) || (item.image !== undefined && item.image.trim() === "")) continue;
           const titleKey = `${item.kind ?? ""}:${normalizeQuery(item.title)}`;
           const matches = seenTitles.get(titleKey);
           if (matches) {
@@ -246,13 +252,14 @@ export function createLibrary(options: LibraryOptions): LibraryService {
             seenTitles.set(titleKey, [{ year: item.year }]);
           }
           seen.add(key);
+          tookAt.set(key, { list: into, idx: into.length });
           into.push(item);
         }
       };
       const ask = async (words: string) => {
         const answers = entries.map(async ({ source }) => {
           try {
-            return (await source.search?.(words)) ?? [];
+            return (await source.search?.(words, lang, fallbackLang)) ?? [];
           } catch {
             return [];
           }

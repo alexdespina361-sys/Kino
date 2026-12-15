@@ -15,6 +15,8 @@ import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
 
+import java.util.Map;
+
 /** The notifications: the friends' (one for each friend, the newest in its place) and the news that an update is ready to install. */
 final class Notices {
     private Notices() {}
@@ -42,8 +44,9 @@ final class Notices {
             case "plan": return "{name} asks when you can watch together";
             case "planYes": return "{name} said yes to your plan";
             case "planNo": return "{name} can't make your plan";
-            // (Not from a friend: something new of a title the profile watches. The site never says which.)
-            case "title": return "Something you watch has a new episode or film";
+            case "title": return "New episode or film available";
+            case "online": return "{name} is online";
+            case "watching": return "{name} started watching";
             default: return "";
         }
     }
@@ -77,20 +80,43 @@ final class Notices {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    static void friend(Context context, String kind, String name, String friend) {
-        // (A kind this version has no words for is shown in the site's words, when the site gave some: a kind added to the site later needs no new app.
-        // One that neither knows is not shown.)
-        String words = word(context, kind, english(kind));
-        if (words.isEmpty() || !allowed(context)) return;
-        channels(context);
+    static void show(Context context, Map<String, String> data) {
+        if (!allowed(context)) return;
+        String kind = data.get("kind");
+        if (kind == null || kind.isEmpty()) return;
+        String name = data.get("name");
+        String friend = data.get("friend");
+        String title = data.get("title");
+        String body = data.get("body");
+        String noticeId = data.get("noticeId");
+
         String who = name == null || name.trim().isEmpty() ? "Kino" : name.trim();
-        String text = words.replace("{name}", who);
-        // (One notification for each friend's messages and one for what each sent; one for everything that is from nobody, by its kind.)
-        String tag = friend == null || friend.isEmpty() ? kind : friend + (kind.equals("chat") ? ":chat" : ":inbox");
+        String contentTitle;
+        String contentText;
+        if (body != null && !body.trim().isEmpty()) {
+            contentTitle = title != null && !title.trim().isEmpty() ? title.trim() : who;
+            contentText = body.trim();
+        } else {
+            String words = word(context, kind, english(kind));
+            if (words.isEmpty()) return;
+            contentTitle = who;
+            contentText = words.replace("{name}", who);
+        }
+
+        channels(context);
+        String tag;
+        if (kind.equals("title")) {
+            tag = (noticeId != null && !noticeId.isEmpty()) ? "title:" + noticeId : "title";
+        } else if (kind.equals("online") || kind.equals("watching")) {
+            tag = (friend == null || friend.isEmpty()) ? kind : (friend.endsWith(":live") ? friend : friend + ":live");
+        } else {
+            tag = (friend == null || friend.isEmpty()) ? kind : friend + (kind.equals("chat") ? ":chat" : ":inbox");
+        }
         NotificationCompat.Builder built = new NotificationCompat.Builder(context, FRIENDS)
                 .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle(who)
-                .setContentText(text)
+                .setContentTitle(contentTitle)
+                .setContentText(contentText)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(contentText))
                 .setAutoCancel(true)
                 .setCategory(kind.equals("chat") ? NotificationCompat.CATEGORY_MESSAGE : NotificationCompat.CATEGORY_SOCIAL)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)

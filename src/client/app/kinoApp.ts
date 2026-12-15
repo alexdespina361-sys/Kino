@@ -151,6 +151,8 @@ const PUSH_WORDS = {
   planYes: "app.push.planYes",
   planNo: "app.push.planNo",
   title: "app.push.title",
+  online: "app.push.online",
+  watching: "app.push.watching",
   channel: "app.push.channel",
   updateReady: "app.update.ready",
   updateInstall: "app.update.install",

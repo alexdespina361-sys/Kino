@@ -205,7 +205,7 @@ export function TracksSheet({
         data-testid={`subtitle-lang-${group.key}`}
         onClick={() => {
           setLanguage(group.key);
-          if (!active) onSubtitle((startTrack(group.tracks, anime) ?? group.tracks[0]!).id);
+          if (!active) onSubtitle((startTrack(group.tracks, true) ?? group.tracks[0]!).id);
         }}
       >
         {group.name}

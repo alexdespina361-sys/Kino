@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { feedbackClosed, FEEDBACK_LIMITS, FEEDBACK_DETAILS_FOR, type FeedbackSummary, type FeedbackThread } from "../../shared";
 import { getLanguage, useT, type Key } from "../i18n";
 import { ChevronIcon, CloseIcon, ImageIcon, PaperclipIcon, RefreshIcon, SendIcon } from "../shared/icons";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 import { checkReceipts, mineOfAccount, openThread, refreshUnread, sendReply, setUnread, totalUnread, type Who } from "./api";
 import { pieceFromFile, release, toAttachments, type Piece } from "./images";
 import { readReceipts } from "./receipts";
@@ -95,9 +96,10 @@ const MAX_REPLY_PICTURES = 2;
 export interface ThreadProps {
   who: Who;
   signedIn: boolean;
+  tv?: boolean;
 }
 
-export function ThreadScreen({ who, signedIn }: ThreadProps) {
+export function ThreadScreen({ who, signedIn, tv = false }: ThreadProps) {
   const t = useT();
   const [thread, setThread] = useState<FeedbackThread | null | "loading">("loading");
   const [text, setText] = useState("");
@@ -256,18 +258,44 @@ export function ThreadScreen({ who, signedIn }: ThreadProps) {
               ))}
             </ul>
           ) : null}
-          <textarea
-            className="fb-text"
-            rows={3}
-            maxLength={FEEDBACK_LIMITS.text}
-            value={text}
-            placeholder={t("feedback.thread.replyHint")}
-            aria-label={t("feedback.thread.reply")}
-            data-nav
-            data-autofocus
-            data-testid="fb-reply-text"
-            onChange={(event) => setText(event.target.value)}
-          />
+          {tv ? (
+            <div className="tv-kbd-wrap">
+              <textarea
+                className="fb-text"
+                rows={3}
+                maxLength={FEEDBACK_LIMITS.text}
+                value={text}
+                placeholder={t("feedback.thread.replyHint")}
+                aria-label={t("feedback.thread.reply")}
+                data-nav
+                data-autofocus
+                data-testid="fb-reply-text"
+                onChange={(event) => setText(event.target.value)}
+              />
+              <TvKeyboardButton
+                mode="text"
+                label={t("feedback.thread.reply")}
+                value={text}
+                onChange={setText}
+                maxLength={FEEDBACK_LIMITS.text}
+                placeholder={t("feedback.thread.replyHint")}
+                testId="fb-reply-text-kbd"
+              />
+            </div>
+          ) : (
+            <textarea
+              className="fb-text"
+              rows={3}
+              maxLength={FEEDBACK_LIMITS.text}
+              value={text}
+              placeholder={t("feedback.thread.replyHint")}
+              aria-label={t("feedback.thread.reply")}
+              data-nav
+              data-autofocus
+              data-testid="fb-reply-text"
+              onChange={(event) => setText(event.target.value)}
+            />
+          )}
           <div className="fb-reply-actions">
             {pieces.length < MAX_REPLY_PICTURES ? (
               <button type="button" className="fb-secondary" data-nav data-testid="fb-reply-picture" onClick={() => picker.current?.click()}>

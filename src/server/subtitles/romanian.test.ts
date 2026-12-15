@@ -65,6 +65,10 @@ describe("Romanian subtitle processing", () => {
     expect(matchesEpisode("Loki.S01E01.1080p.WEB-DL.srt", 1, 1)).toBe(true);
     expect(matchesEpisode("Loki.1x01.Glorious.Purpose.srt", 1, 1)).toBe(true);
     expect(matchesEpisode("Breaking.Bad.Season.1.Episode.1.Pilot.srt", 1, 1)).toBe(true);
+    expect(matchesEpisode("Show.Sezonul.1.Episodul.1.srt", 1, 1)).toBe(true);
+    expect(matchesEpisode("Show.S02.Ep01.srt", 1, 1)).toBe(false);
+    expect(matchesEpisode("Show.1080p.Ep01.srt", 1, 1)).toBe(true);
+    expect(matchesEpisode("Show.2024.WEB-DL.srt", 20, 24)).toBe(false);
     expect(matchesEpisode("Loki.S01E02.Variant.srt", 1, 1)).toBe(false);
     expect(matchesEpisode("Loki.S02E01.srt", 1, 1)).toBe(false);
   });

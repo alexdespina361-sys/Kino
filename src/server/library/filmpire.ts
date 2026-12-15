@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AGE_COUNTRIES, sectionOf, type EpisodeDetail, type LibraryItem, type LibraryRow, type LibrarySection, type TitleAbout } from "../../shared";
+import { AGE_COUNTRIES, bestNearness, foldText, mergeItemAliases, normalizeQuery, sectionOf, type EpisodeDetail, type LibraryItem, type LibraryRow, type LibrarySection, type NameLanguage, type TitleAbout } from "../../shared";
 import { remember } from "../boundedMap";
 import { hasRomanianDub, hasRomanianDubSync, romanianDubsOn } from "../dubs/romanian";
 import { providerFetch } from "../resolvers/providerFetch";
@@ -361,9 +361,14 @@ function toLibraryItem(raw: unknown, defaultType?: "movie" | "tv", listed = true
     isAnimation: section !== undefined,
   });
 
+  const rawOriginals = [doc.original_title, doc.original_name].map((value) => value?.trim()).filter((value): value is string => Boolean(value));
+  const titleFold = foldText(title);
+  const aliases = [...new Set(rawOriginals)].filter((name) => foldText(name) !== titleFold).slice(0, 6);
+
   return {
     id: `filmpire-${isTv ? "tv" : "movie"}-${doc.id}`,
     title: title.slice(0, 300),
+    ...(aliases.length > 0 ? { aliases: aliases.map((name) => name.slice(0, 300)) } : {}),
     ...(validYear ? { year: validYear } : {}),
     ...(poster ? { image: poster } : {}),
     ...(backdrop ? { backdrop } : {}),
@@ -593,39 +598,85 @@ export function filmpireSource(options: FilmpireSourceOptions = {}): LibrarySour
       if (!cat || page < 2 || page > MAX_PAGE) return { items: [], last: true };
       return askPage(cat, page, true);
     },
-    async search(queryText: string): Promise<LibraryItem[]> {
+    async search(queryText: string, lang?: NameLanguage, fallbackLang?: NameLanguage): Promise<LibraryItem[]> {
       const q = queryText.trim();
       if (!q) return [];
+      const TMDB_LANG: Record<NameLanguage, string> = { ro: "ro-RO", it: "it-IT" };
+      const localLang = lang ? TMDB_LANG[lang] : /[ăâîșțşţ]/i.test(q) ? "ro-RO" : undefined;
+      const foldedQ = foldText(q);
+      const hasMarks = foldedQ !== q.toLowerCase() && normalizeQuery(q) !== "";
       try {
-        const askSearchPage = async (page: number) => {
-          const fullUrl = `${BASE_URL}/search/multi?api_key=${apiKey}&query=${encodeURIComponent(q)}&page=${page}`;
-          const res = await get(fullUrl, { signal: AbortSignal.timeout(timeoutMs), headers: { accept: "application/json" } });
-          return res.ok ? TmdbSearchSchema.parse(await res.json()) : null;
-        };
-        const first = await askSearchPage(1);
-        if (!first) return [];
-        const rest = await Promise.all(Array.from({ length: Math.min(first.total_pages ?? 1, SEARCH_PAGES) - 1 }, (_, at) => askSearchPage(at + 2).catch(() => null)));
+        const askLanguage = async (words: string, tmdbLang?: string): Promise<{ first: LibraryItem[]; further: LibraryItem[] }> => {
+          const askSearchPage = async (page: number) => {
+            const langPart = tmdbLang ? `&language=${tmdbLang}` : "";
+            const fullUrl = `${BASE_URL}/search/multi?api_key=${apiKey}&query=${encodeURIComponent(words)}${langPart}&page=${page}`;
+            const res = await get(fullUrl, { signal: AbortSignal.timeout(timeoutMs), headers: { accept: "application/json" } });
+            return res.ok ? TmdbSearchSchema.parse(await res.json()) : null;
+          };
+          const firstPage = await askSearchPage(1);
+          if (!firstPage) return { first: [], further: [] };
+          const rest = await Promise.all(Array.from({ length: Math.min(firstPage.total_pages ?? 1, SEARCH_PAGES) - 1 }, (_, at) => askSearchPage(at + 2).catch(() => null)));
 
-        const toItems = async (results: unknown[]) =>
-          (await watchableNow(shouldFilterTrash ? results.filter((item) => !isTrashItem(item)) : results))
-            .map((item) => toLibraryItem(item))
-            .filter((item): item is LibraryItem => item !== null);
-        const items = await toItems(first.results);
-        const seen = new Set(items.map((item) => item.id));
-        const further = (await toItems(rest.flatMap((page) => page?.results ?? []))).filter((item) => {
+          const toItems = async (results: unknown[]) =>
+            (await watchableNow(shouldFilterTrash ? results.filter((item) => !isTrashItem(item)) : results))
+              .map((item) => toLibraryItem(item))
+              .filter((item): item is LibraryItem => item !== null);
+          const first = await toItems(firstPage.results);
+          const seen = new Set(first.map((item) => item.id));
+          const further = (await toItems(rest.flatMap((page) => page?.results ?? []))).filter((item) => !seen.has(item.id) && seen.add(item.id));
+          return { first, further };
+        };
+
+        const tasks: Array<Promise<{ first: LibraryItem[]; further: LibraryItem[] }>> = [askLanguage(q)];
+        if (localLang) tasks.push(askLanguage(q, localLang));
+        if (hasMarks) tasks.push(askLanguage(foldedQ, localLang ?? "ro-RO"));
+        const [base, ...extras] = await Promise.all(tasks);
+        const primary = base!;
+        if (!localLang && !hasMarks && fallbackLang) {
+          const allBase = [...primary.first, ...primary.further];
+          if (allBase.every((item) => bestNearness(item, q) > 1)) {
+            extras.push(await askLanguage(q, TMDB_LANG[fallbackLang]));
+          }
+        }
+
+        const merged = new Map<string, { item: LibraryItem; isFirst: boolean }>();
+        const addAll = (list: readonly LibraryItem[], isFirst: boolean) => {
+          for (const item of list) {
+            const have = merged.get(item.id);
+            if (!have) merged.set(item.id, { item, isFirst });
+            else {
+              have.item = mergeItemAliases(have.item, item);
+              if (isFirst) have.isFirst = true;
+            }
+          }
+        };
+        addAll(primary.first, true);
+        addAll(primary.further, false);
+        for (const extra of extras) {
+          addAll(extra.first, true);
+          addAll(extra.further, false);
+        }
+
+        const firstItems: LibraryItem[] = [];
+        const furtherItems: LibraryItem[] = [];
+        for (const { item, isFirst } of merged.values()) {
+          if (isFirst) {
+            firstItems.push(item);
+            continue;
+          }
           const parsed = parseWatchLink(item.url);
           const record = shouldVerify && parsed ? probeCache.get(`${parsed.type}:${parsed.id}`) : undefined;
-          return !seen.has(item.id) && seen.add(item.id) && !(record?.status === 404 && now() - record.checkedAt < PROBE_TTL_MS);
-        });
+          if (!(item.section !== "anime" && record?.status === 404 && now() - record.checkedAt < PROBE_TTL_MS)) furtherItems.push(item);
+        }
 
-        if (!shouldVerify || items.length === 0) return [...items, ...further];
+        if (!shouldVerify || firstItems.length === 0) return [...firstItems, ...furtherItems];
 
         const probeResults = await Promise.all(
-          items.map(async (item) => {
+          firstItems.map(async (item) => {
             const parsed = parseWatchLink(item.url);
             if (!parsed) return item;
             const probe = await probePlayback(parsed.id, parsed.type, probeFetcher, probeCache, now, probeTimeout, probeSlots);
-            if (!probe.ok) return null;
+            if (!probe.ok && item.section !== "anime") return null;
             if (parsed.type === "tv" && probe.seasons && probe.seasons.length > 0) {
               remember(preloadedSeasons, parsed.id, probe.seasons, MAX_PRELOADED_SEASONS);
               if (probe.seasonCounts) remember(preloadedSeasonCounts, parsed.id, probe.seasonCounts, MAX_PRELOADED_SEASONS);
@@ -634,7 +685,7 @@ export function filmpireSource(options: FilmpireSourceOptions = {}): LibrarySour
           }),
         );
 
-        return [...probeResults.filter((item): item is LibraryItem => item !== null), ...further];
+        return [...probeResults.filter((item): item is LibraryItem => item !== null), ...furtherItems];
       } catch {
         return [];
       }
@@ -661,7 +712,7 @@ export function filmpireSource(options: FilmpireSourceOptions = {}): LibrarySour
           const parsed = parseWatchLink(item.url);
           if (!parsed) return item;
           const probe = await probePlayback(parsed.id, parsed.type, probeFetcher, probeCache, now, probeTimeout, probeSlots);
-          if (!probe.ok) return null;
+          if (!probe.ok && item.section !== "anime") return null;
           if (parsed.type === "tv" && probe.seasons && probe.seasons.length > 0) {
             remember(preloadedSeasons, parsed.id, probe.seasons, MAX_PRELOADED_SEASONS);
             if (probe.seasonCounts) remember(preloadedSeasonCounts, parsed.id, probe.seasonCounts, MAX_PRELOADED_SEASONS);

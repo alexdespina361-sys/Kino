@@ -38,15 +38,21 @@ import type { ScreenProofs } from "./screens";
 import type { FriendError, StoredItem } from "./friends";
 import type { StoreError, AccountStore } from "./store";
 
+export const ONLINE_AWAY_MS = 30 * 60_000;
+
 class Presence {
   private readonly seen = new Map<string, number>();
 
   constructor(private readonly now: () => number) {}
 
-  heartbeat(profileId: string): void {
+  heartbeat(profileId: string, prevSeen?: number): boolean {
     const at = this.now();
+    const was = this.seen.get(profileId);
+    const wasOnline = was !== undefined && at - was < ONLINE_MS;
+    const last = prevSeen !== undefined && was !== undefined ? Math.max(prevSeen, was) : (prevSeen ?? was);
     this.seen.set(profileId, at);
     if (this.seen.size > 2000) this.prune(at);
+    return !wasOnline && (last === undefined || at - last >= ONLINE_AWAY_MS);
   }
 
   online(profileId: string): boolean {
@@ -298,8 +304,9 @@ export function friendRoutes(app: FastifyInstance, helpers: FriendRouteHelpers):
     const me = asker(request, reply);
     if (!me) return reply;
     if (friendChoices(store.settingsOf(me.profileId)).friendsPresence) {
-      presence.heartbeat(me.profileId);
+      const cameOnline = presence.heartbeat(me.profileId, store.seenAt(me.profileId));
       store.markSeen(me.profileId);
+      if (cameOnline) store.notifyOnline(me.profileId);
     } else {
       presence.forget(me.profileId);
       store.forgetSeen(me.profileId);

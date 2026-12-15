@@ -4,7 +4,7 @@ import { streamAddress } from "./streamAddress";
 export function createSitefilmeAdapter(): SiteAdapter {
   return {
     id: "sitefilme",
-    domains: ["sitefilme.com", "sitefilme.net", "sitefilme.org"],
+    domains: ["sitefilme.com", "sitefilme.org"],
     async resolve(url: URL): Promise<ResolveResult> {
       const { safeFetch } = await import("../safe-fetch");
       const { extractMedia } = await import("../html-extract");

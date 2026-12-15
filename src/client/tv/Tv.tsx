@@ -65,6 +65,7 @@ import {
   describeTrack,
   parsePrefs,
   pickBaseSubtitleTrack,
+  pickDefaultAudioTrack,
   pickTrack,
   PREFS_KEY,
   serializePrefs,
@@ -387,9 +388,9 @@ export function Tv() {
   childRef.current = child;
   const holding = useProfileHold();
   useEffect(() => {
-    if (following || !currentMedia || (player.state !== "playing" && player.state !== "paused") || player.buffering || !stateIsFor(currentMedia, player)) return;
+    if (!currentMedia || (player.state !== "playing" && player.state !== "paused") || player.buffering || !stateIsFor(currentMedia, player)) return;
     profileStore.playbackAt(currentMedia, player);
-  }, [player, currentMedia, following]);
+  }, [player, currentMedia]);
 
   const [toast, setToast] = useState<{ id: number; text: string; notice?: boolean; side?: "back" | "forward" } | null>(null);
   const toastIdRef = useRef(0);
@@ -740,7 +741,7 @@ export function Tv() {
     const id = pickBaseSubtitleTrack(subtitles.tracks, wanted.subtitles, {
       chosen: settings.subtitleLanguages,
       only: settings.onlySubtitleLanguages,
-      plainFirst: Boolean(currentMediaRef.current?.anime),
+      plainFirst: true,
     });
     if (id !== undefined && id !== subtitles.current) engine.setSubtitle(id);
   }, [player.subtitles]);
@@ -751,7 +752,7 @@ export function Tv() {
     const audio = player.audio;
     if (!engine || !audio || applied.audio || audio.tracks.length < 2) return;
     applied.audio = true;
-    const id = prefsRef.current.audio ? pickTrack(audio.tracks, prefsRef.current.audio) : undefined;
+    const id = prefsRef.current.audio ? pickTrack(audio.tracks, prefsRef.current.audio) : pickDefaultAudioTrack(audio.tracks, audio.current);
     if (id !== undefined && id !== audio.current) engine.setAudio(id);
   }, [player.audio]);
 
@@ -988,7 +989,7 @@ export function Tv() {
               }
               putMedia(command.media);
               follower.reset();
-              if (!followingRef.current) profileStore.playbackStarted(command.media);
+              profileStore.playbackStarted(command.media);
               clearUpNext();
               setUpNextDismissed(false);
               resetApplied();

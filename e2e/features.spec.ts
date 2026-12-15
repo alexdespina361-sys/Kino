@@ -1162,7 +1162,7 @@ test.describe("languages", () => {
     await expect(phone.getByTestId("subtitle-more")).toHaveCount(0);
   });
 
-  test("an anime starts with the plain version, the menu's Version 1, before a named release, by itself and when its language is picked; anything else starts with the release", async ({ browser }) => {
+  test("subtitles start with the plain version, the menu's Version 1, before a named release, by itself and when its language is picked, for anime, movies and series alike", async ({ browser }) => {
     const tracks = [
       { id: "web", label: "English · Frieren.S01E05.1080p.WEB.H264", lang: "en", url: "/fixtures/sample.vtt" },
       { id: "plain", label: "English", lang: "en", url: "/fixtures/sample.vtt" },
@@ -1192,7 +1192,7 @@ test.describe("languages", () => {
     anime.phone.close();
 
     const film = await playing(false);
-    await expect.poll(film.current).toBe(0);
+    await expect.poll(film.current).toBe(1);
     film.phone.close();
   });
 

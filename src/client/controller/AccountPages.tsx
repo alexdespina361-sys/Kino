@@ -219,6 +219,16 @@ function FriendsGroup({ onOpen }: { onOpen: () => void }) {
             ))}
             {sunset.includes("friendsMessages") && <Switch label={t("chat.settingsSwitch")} checked={choices.friendsMessages} onChange={(on) => change("friendsMessages", on)} testId="friends-messages" />}
             {sunset.includes("newsPopups") && <Switch label={t("friends.popups")} hint={t("friends.popupsHelp")} checked={settings.newsPopups !== false} onChange={(on) => set("newsPopups", on ? undefined : false)} testId="news-popups-switch" />}
+            <Switch
+              label={t("friends.livePush")}
+              hint={t("friends.livePushHelp")}
+              checked={settings.friendsLivePush !== false}
+              onChange={(on) => {
+                set("friendsLivePush", on ? undefined : false);
+                account.syncNow();
+              }}
+              testId="friends-live-push"
+            />
           </Rows>
           <p className="muted small" data-testid="friends-messages-hint">
             {t("chat.settingsHint", CHAT_FACTS)}

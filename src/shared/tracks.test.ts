@@ -146,7 +146,10 @@ describe("releaseRank", () => {
     expect(releaseRank("English (3) · The.Boondocks.S01E10.The.Itis.DVDRip.XviD-TOPAZ.English")).toBe(2);
     expect(releaseRank("English · The.Bad.Guys.2022.HDRip.XviD.AC3-EVO")).toBe(3);
     expect(releaseRank("English (8) · THE-BAD-GUYS-2022-ENGCP")).toBe(3);
-    expect(releaseRank("Film.2023.CAM")).toBe(3);
+    expect(releaseRank("Film.2023.CAM")).toBe(4);
+    expect(releaseRank("Film.2023.DVDSCR")).toBe(4);
+    expect(releaseRank("Movie.HDCAM.x264")).toBe(4);
+    expect(releaseRank("Interstellar.2014.R6CAM.XViD")).toBe(4);
     expect(releaseRank("English")).toBe(3);
   });
 
@@ -157,10 +160,12 @@ describe("releaseRank", () => {
     expect(releaseRank("Film.2023.SDVD")).toBe(3);
   });
 
-  it("puts a track of only the songs or only the forced lines last, whatever its release", () => {
-    expect(releaseRank("English (7) · The Bad Guys.2022.BDRemux.1080p.3D-MVC.Eng-Songs")).toBe(4);
-    expect(releaseRank("Film.2023.WEB-DL.Forced")).toBe(4);
-    expect(releaseRank("English (FORCED)")).toBe(4);
+  it("puts a track of only the songs, forced lines, or split CD parts last, whatever its release", () => {
+    expect(releaseRank("English (7) · The Bad Guys.2022.BDRemux.1080p.3D-MVC.Eng-Songs")).toBe(5);
+    expect(releaseRank("Film.2023.WEB-DL.Forced")).toBe(5);
+    expect(releaseRank("English (FORCED)")).toBe(5);
+    expect(releaseRank("Film.2005.BluRay.CD1")).toBe(5);
+    expect(releaseRank("Film.2005.DVDRip.Part.1.of.2")).toBe(5);
   });
 });
 

@@ -447,6 +447,109 @@ async function proxyRequest(
 
   const isSegment = isSegmentPath(targetUrl.pathname) || contentType.includes("video/mp2t") || contentType.includes("video/iso.segment");
 
+  // Sniff extensionless playlists served with generic content-type (e.g. /plp/... with application/octet-stream)
+  let bodyOverride: AsyncIterable<Uint8Array> | undefined;
+  if (
+    !isSegment &&
+    request.method !== "HEAD" &&
+    !request.headers.range &&
+    (!contentType || /octet-stream|text\/plain/i.test(contentType)) &&
+    upstreamResponse.body
+  ) {
+    const reader = upstreamResponse.body.getReader();
+    let firstChunk: Uint8Array | undefined;
+    let firstLate = false;
+    const firstTimer = setTimeout(() => {
+      firstLate = true;
+      abortController.abort();
+    }, upstreamMs);
+    try {
+      const first = await reader.read();
+      if (!first.done && first.value) firstChunk = first.value;
+    } catch (error) {
+      if (firstLate) throw new UpstreamTooSlow();
+      throw error;
+    } finally {
+      clearTimeout(firstTimer);
+    }
+
+    if (firstChunk) {
+      const prefix = Buffer.from(firstChunk)
+        .toString("utf8", 0, Math.min(firstChunk.length, 64))
+        .replace(/^\uFEFF/, "")
+        .trimStart();
+      if (prefix.startsWith("#EXTM3U")) {
+        if (!video && !isUpstreamMedia) {
+          await reader.cancel().catch(() => {});
+          return turnAway();
+        }
+        const restChunks: Buffer[] = [Buffer.from(firstChunk)];
+        let totalBytes = firstChunk.length;
+        let restLate = false;
+        let tooLong = false;
+        const restTimer = setTimeout(() => {
+          restLate = true;
+          abortController.abort();
+        }, upstreamMs);
+        try {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            if (next.value) {
+              totalBytes += next.value.length;
+              if (totalBytes > TEXT_MAX_BYTES) {
+                tooLong = true;
+                await reader.cancel().catch(() => {});
+                break;
+              }
+              restChunks.push(Buffer.from(next.value));
+            }
+          }
+        } catch (error) {
+          if (restLate) throw new UpstreamTooSlow();
+          throw error;
+        } finally {
+          clearTimeout(restTimer);
+        }
+        if (tooLong) return reply.code(502).header("Content-Type", TEXT_TYPE).send("The playlist is too long");
+        const m3u8Text = Buffer.concat(restChunks).toString("utf8");
+        let rewritten: string;
+        try {
+          rewritten = rewriteM3u8(m3u8Text, upstreamUrl.href, referer, options.rewriteUrl);
+        } catch (error) {
+          if (error instanceof PlaylistTooLong) return reply.code(502).header("Content-Type", TEXT_TYPE).send("The playlist is too long");
+          throw error;
+        }
+        reply.header("Cache-Control", "no-store");
+        if (stats) stats.bytes += Buffer.byteLength(rewritten);
+        reply.header("Content-Type", "application/vnd.apple.mpegurl");
+        return reply.code(statusFrom(upstreamResponse.status)).send(rewritten);
+      }
+
+      bodyOverride = (async function* () {
+        let finished = false;
+        try {
+          yield firstChunk!;
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) {
+              finished = true;
+              break;
+            }
+            if (next.value) yield next.value;
+          }
+        } finally {
+          if (!finished) await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+      })();
+    } else {
+      bodyOverride = (async function* () {
+        reader.releaseLock();
+      })();
+    }
+  }
+
   if (isSegment && upstreamResponse.ok) {
     reply.header("Cache-Control", "public, max-age=86400, immutable");
   }
@@ -465,8 +568,9 @@ async function proxyRequest(
     return reply.send();
   }
 
-  if (upstreamResponse.body) {
-    return reply.send(Readable.from(counted(untilSilent(Readable.fromWeb(upstreamResponse.body as any), upstreamMs, abortController), stats), { objectMode: false }));
+  const rawStream = bodyOverride ?? (upstreamResponse.body ? Readable.fromWeb(upstreamResponse.body as any) : undefined);
+  if (rawStream) {
+    return reply.send(Readable.from(counted(untilSilent(rawStream, upstreamMs, abortController), stats), { objectMode: false }));
   }
 
   return reply.send();

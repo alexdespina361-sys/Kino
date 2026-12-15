@@ -1,7 +1,9 @@
 import MiniSearch, { type Query } from "minisearch";
 import type { LibraryItem, LibraryRow } from "./library";
 
-const fold = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").replace(/['’ʼ]/g, "").toLowerCase();
+export const foldText = (text: string): string => text.normalize("NFD").replace(/\p{M}/gu, "").replace(/['’ʼ]/g, "").toLowerCase();
+const fold = foldText;
+export type ExtraNames = (item: LibraryItem) => readonly string[];
 
 const ALIASES: Record<string, string> = {
   lotr: "lord of the rings",
@@ -33,9 +35,37 @@ export function itemsOf(rows: readonly LibraryRow[]): LibraryItem[] {
   return rows.flatMap((row) => row.items.filter((item) => !seen.has(item.id) && seen.add(item.id)));
 }
 
+function namesOf(item: LibraryItem, extra?: ExtraNames): string[] {
+  const extraList = extra?.(item) ?? [];
+  if (!item.aliases?.length && extraList.length === 0) return [item.title];
+  return [item.title, ...(item.aliases ?? []), ...extraList].filter(Boolean);
+}
+
+export function mergeItemAliases(base: LibraryItem, incoming: LibraryItem): LibraryItem {
+  const incomingNames = [incoming.title, ...(incoming.aliases ?? [])];
+  const baseFold = fold(base.title);
+  const seen = new Set([baseFold, ...(base.aliases ?? []).map(fold)]);
+  const added: string[] = [];
+  for (const name of incomingNames) {
+    const trimmed = name.trim().slice(0, 300);
+    if (!trimmed) continue;
+    const key = fold(trimmed);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    added.push(trimmed);
+  }
+  if (added.length === 0) return base;
+  return { ...base, aliases: [...(base.aliases ?? []), ...added].slice(0, 8) };
+}
+
 function fieldOf(item: LibraryItem, field: string): string {
-  if (field === "title") return fold(item.title);
-  if (field === "joined") return fold(item.title).replace(/[^\p{L}\p{N}]+/gu, "");
+  if (field === "title") return namesOf(item).map(fold).join(" ");
+  if (field === "joined") {
+    return namesOf(item)
+      .map((name) => fold(name).replace(/[^\p{L}\p{N}]+/gu, ""))
+      .filter(Boolean)
+      .join(" ");
+  }
   if (field === "year") return String(item.year ?? "");
   return item.id;
 }
@@ -85,7 +115,16 @@ export class TitleIndex {
 
   add(items: Iterable<LibraryItem>): void {
     for (const item of items) {
-      if (this.titles.has(item.id)) continue;
+      const existing = this.titles.get(item.id);
+      if (existing) {
+        const updated = mergeItemAliases(existing, item);
+        if (updated !== existing) {
+          this.words?.discard(item.id);
+          this.words?.add(updated);
+          this.titles.set(item.id, updated);
+        }
+        continue;
+      }
       this.words?.add(item);
       this.titles.set(item.id, item);
       this.order.set(item.id, this.count++);
@@ -156,7 +195,20 @@ export class TitleIndex {
       .map((hit) => this.titles.get(hit.id)!);
   }
 
-  search(query: string, wanted = WANTED): { items: LibraryItem[]; exact: number } {
+  private findExtra(query: string, extra: ExtraNames): LibraryItem[] {
+    const words = comparable(normalizeQuery(query));
+    if (words.length === 0) return [];
+    const out: LibraryItem[] = [];
+    for (const item of this.titles.values()) {
+      const names = extra(item);
+      if (names.length === 0) continue;
+      const typed = words.filter((word) => word !== String(item.year));
+      if (typed.length > 0 && names.some((name) => nameNearness(name, typed) <= 2)) out.push(item);
+    }
+    return out;
+  }
+
+  search(query: string, wanted = WANTED, extra?: ExtraNames): { items: LibraryItem[]; exact: number } {
     const seen = new Set<string>();
     const take = (items: LibraryItem[], into: LibraryItem[]) => {
       for (const item of items) {
@@ -168,15 +220,22 @@ export class TitleIndex {
     const exact: LibraryItem[] = [];
     const closest: LibraryItem[] = [];
     take(this.find(query, "strict"), exact);
+    if (extra) take(this.findExtra(query, extra), exact);
     if (exact.length < wanted) take(this.find(query, "relaxed"), exact);
     if (exact.length < wanted) take(this.find(query, "loose"), closest);
-    const ranked = rankByQuery(exact, query);
-    return { items: [...ranked, ...rankByQuery(closest, query).slice(0, CLOSEST_MAX)], exact: ranked.length };
+    const ranked = rankByQuery(exact, query, extra);
+    return { items: [...ranked, ...rankByQuery(closest, query, extra).slice(0, CLOSEST_MAX)], exact: ranked.length };
   }
 }
 
-export function searchItems(items: readonly LibraryItem[], query: string): LibraryItem[] {
-  return new TitleIndex(items).find(query, "strict");
+export function searchItems(items: readonly LibraryItem[], query: string, extra?: ExtraNames): LibraryItem[] {
+  if (!extra) return new TitleIndex(items).find(query, "strict");
+  const augmented = items.map((item) => {
+    const names = extra(item);
+    return names.length > 0 ? { ...item, aliases: [...new Set([...(item.aliases ?? []), ...names])] } : item;
+  });
+  const byId = new Map(items.map((item) => [item.id, item]));
+  return new TitleIndex(augmented).find(query, "strict").map((hit) => byId.get(hit.id) ?? hit);
 }
 
 function comparable(words: string): string[] {
@@ -184,10 +243,9 @@ function comparable(words: string): string[] {
   return list.length > 1 && (list[0] === "the" || list[0] === "a" || list[0] === "an") ? list.slice(1) : list;
 }
 
-function nearness(item: LibraryItem, typed: readonly string[]): number {
-  const words = typed.filter((word) => word !== String(item.year));
+function nameNearness(name: string, words: readonly string[]): number {
   if (words.length === 0) return 4;
-  const title = comparable(fold(item.title).replace(/[^\p{L}\p{N}]+/gu, " ").trim());
+  const title = comparable(fold(name).replace(/[^\p{L}\p{N}]+/gu, " ").trim());
   const said = words.join(" ");
   const is = title.join(" ");
   const joinedTitle = title.join("");
@@ -205,11 +263,23 @@ function nearness(item: LibraryItem, typed: readonly string[]): number {
   return joinedTitle.includes(joinedSaid) ? 3 : 4;
 }
 
-export function rankByQuery(items: readonly LibraryItem[], query: string): LibraryItem[] {
+export function bestNearness(item: LibraryItem, typed: readonly string[] | string, extra?: ExtraNames): number {
+  const words = (typeof typed === "string" ? comparable(normalizeQuery(typed)) : typed).filter((word) => word !== String(item.year));
+  if (words.length === 0) return 4;
+  let best = 4;
+  for (const name of namesOf(item, extra)) {
+    const score = nameNearness(name, words);
+    if (score < best) best = score;
+    if (best === 0) return 0;
+  }
+  return best;
+}
+
+export function rankByQuery(items: readonly LibraryItem[], query: string, extra?: ExtraNames): LibraryItem[] {
   const words = comparable(normalizeQuery(query));
   if (words.length === 0) return [...items];
   return items
-    .map((item, at) => ({ item, at, near: nearness(item, words) }))
+    .map((item, at) => ({ item, at, near: bestNearness(item, words, extra) }))
     .sort((a, b) => a.near - b.near || a.at - b.at)
     .map(({ item }) => item);
 }

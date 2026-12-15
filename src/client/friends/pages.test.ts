@@ -471,4 +471,26 @@ describe("a friend's page", () => {
     expect(friendGrid({ ...view, tab: "ratings" }, state(), null, null)).toMatchObject({ entries: [], empty: t("common.loading") });
     expect(friendGrid({ ...view, tab: "ratings" }, state(), null, { problem: "offline" })).toMatchObject({ entries: [], empty: "offline" });
   });
+
+  it("shows what the friend watched (including non-list and watch-party titles) on the Watched tab, or why it cannot", () => {
+    const grid = friendGrid({ ...view, tab: "watched" }, state({ activity: [watched("pro_sam", "k", { season: 1, episode: 4, percent: 55 })] }), null, null, true, NOW);
+    expect(grid?.entries).toHaveLength(1);
+    expect(grid?.entries[0]).toMatchObject({ title: "Alien", url: "https://filmpire.sc/watch/2", progress: 0.55 });
+    expect(grid?.entries[0]?.note).toContain("S1:E4");
+
+    expect(friendGrid({ ...view, tab: "watched" }, state(), null, null, true, NOW)).toMatchObject({
+      entries: [],
+      empty: t("friends.noWatched", { name: "Sam" }),
+    });
+
+    const quiet = state({ friends: [{ ...sam, activity: false }] });
+    expect(friendGrid({ ...view, tab: "watched" }, quiet, null, null, true, NOW)).toMatchObject({
+      entries: [],
+      empty: t("friends.hintTheirs", { name: "Sam" }),
+    });
+    expect(friendGrid({ ...view, tab: "watched" }, quiet, null, null, false, NOW)).toMatchObject({
+      entries: [],
+      empty: t("friends.hintMine", { name: "Sam", switch: t("friends.switchGive") }),
+    });
+  });
 });

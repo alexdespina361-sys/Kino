@@ -128,6 +128,6 @@ public class KinoMessaging extends FirebaseMessagingService {
             return;
         }
         if (MainActivity.onScreen) return;
-        Notices.friend(this, kind, data.get("name"), data.get("friend"));
+        Notices.show(this, data);
     }
 }

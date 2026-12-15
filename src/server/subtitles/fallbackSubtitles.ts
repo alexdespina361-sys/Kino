@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeLang } from "../../shared/lang";
 import type { SubtitleTrack } from "../../shared/media";
+import { remember } from "../boundedMap";
 import { MAX_ARCHIVE_BYTES, readCapped, siteFetch } from "./romanian";
 import { extractSubtitlesFromZip } from "./unzip";
 
@@ -11,7 +12,7 @@ export interface FallbackSubtitleRecord {
   label: string;
   lang: string;
   vtt: string;
-  source: "tvsubtitles" | "subdl";
+  source: "tvsubtitles" | "subdl" | "gestdown" | "yts";
   season?: number;
   episode?: number;
 }
@@ -69,6 +70,7 @@ export class FallbackSubtitleManager {
   private keptChars = 0;
   private nothingSince = new Map<string, number>();
   private pending = new Map<string, Promise<FallbackSubtitleRecord[]>>();
+  private gestdownShowCache = new Map<string, string>();
   private dataDir?: string;
   private readonly get: typeof fetch;
 
@@ -85,8 +87,49 @@ export class FallbackSubtitleManager {
     const season = Number(params.season);
     const episode = Number(params.episode);
     if (!params.title || !Number.isInteger(season) || !Number.isInteger(episode) || season < 0 || episode < 1) return [];
-    const key = `${normalizeSearchTitle(params.title)}:s${season}`;
-    if (!normalizeSearchTitle(params.title)) return [];
+    const normTitle = normalizeSearchTitle(params.title);
+    if (!normTitle) return [];
+
+    // 1. Prefer Gestdown (keyless Addic7ed JSON API, exact per-episode match)
+    const epKey = `gd:${normTitle}:s${season}e${episode}`;
+    let gdRecords: FallbackSubtitleRecord[] = [];
+    const epNothing = this.nothingSince.get(epKey);
+    const showNothing = this.nothingSince.get(`gdshow:${normTitle}`);
+    if ((epNothing === undefined || Date.now() - epNothing >= NOTHING_FOR) && (showNothing === undefined || Date.now() - showNothing >= NOTHING_FOR)) {
+      let cachedEp = this.cacheByTitleSeason.get(epKey);
+      if (cachedEp) this.keep(epKey, cachedEp);
+      if (!cachedEp) {
+        let epPending = this.pending.get(epKey);
+        if (!epPending) {
+          epPending = this.fetchGestdownEpisode(params.title, season, episode, params)
+            .catch(() => [])
+            .then((recs) => {
+              if (recs.length > 0) this.cacheRecords(epKey, recs);
+              else {
+                this.nothingSince.set(epKey, Date.now());
+                if (this.nothingSince.size > 2000) this.nothingSince.delete(this.nothingSince.keys().next().value!);
+              }
+              return recs;
+            })
+            .finally(() => this.pending.delete(epKey));
+          this.pending.set(epKey, epPending);
+        }
+        cachedEp = await epPending;
+      }
+      gdRecords = cachedEp;
+    }
+
+    if (gdRecords.length > 0) {
+      return gdRecords.map((sub, idx) => ({
+        id: 8000 + idx,
+        url: `/api/subtitles/fallback/${sub.id}.vtt`,
+        label: sub.label.slice(0, 100),
+        lang: sub.lang.slice(0, 20),
+      }));
+    }
+
+    // 2. Fallback to TVSubtitles season pack / SubDL only if Gestdown had nothing
+    const key = `${normTitle}:s${season}`;
     const nothing = this.nothingSince.get(key);
     if (nothing !== undefined && Date.now() - nothing < NOTHING_FOR) return [];
 
@@ -110,6 +153,48 @@ export class FallbackSubtitleManager {
 
     return episodeMatches.map((sub, idx) => ({
       id: 8000 + idx,
+      url: `/api/subtitles/fallback/${sub.id}.vtt`,
+      label: sub.label.slice(0, 100),
+      lang: sub.lang.slice(0, 20),
+    }));
+  }
+
+  async getMovieSubtitles(imdbId: string, title?: string): Promise<SubtitleTrack[]> {
+    const cleanImdb = imdbId.startsWith("tt") ? imdbId : `tt${imdbId}`;
+    const key = `yts:${cleanImdb.toLowerCase()}`;
+    const nothing = this.nothingSince.get(key);
+    if (nothing !== undefined && Date.now() - nothing < NOTHING_FOR) return [];
+
+    let records = this.cacheByTitleSeason.get(key);
+    if (records) this.keep(key, records);
+    if (!records) {
+      let underway = this.pending.get(key);
+      if (!underway) {
+        underway = (async () => {
+          if (this.dataDir) {
+            const diskSubs = await this.loadFromDisk(key);
+            if (diskSubs && diskSubs.length > 0) {
+              this.cacheRecords(key, diskSubs);
+              return diskSubs;
+            }
+          }
+          const found = await this.fetchYtsMovieSubtitles(cleanImdb, title).catch(() => []);
+          if (found.length > 0) {
+            this.cacheRecords(key, found);
+            if (this.dataDir) void this.saveToDisk(key, found);
+          } else {
+            this.nothingSince.set(key, Date.now());
+            if (this.nothingSince.size > 2000) this.nothingSince.delete(this.nothingSince.keys().next().value!);
+          }
+          return found;
+        })().finally(() => this.pending.delete(key));
+        this.pending.set(key, underway);
+      }
+      records = await underway;
+    }
+
+    return records.map((sub, idx) => ({
+      id: 8100 + idx,
       url: `/api/subtitles/fallback/${sub.id}.vtt`,
       label: sub.label.slice(0, 100),
       lang: sub.lang.slice(0, 20),
@@ -191,6 +276,264 @@ export class FallbackSubtitleManager {
     }
   }
 
+  async fetchGestdownEpisode(
+    title: string,
+    season: number,
+    episode: number,
+    params: FallbackSearchParams = {},
+  ): Promise<FallbackSubtitleRecord[]> {
+    const normTitle = normalizeSearchTitle(title);
+    if (!normTitle) return [];
+    const headers = {
+      Accept: "application/json",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    };
+
+    const cacheKey = params.tmdbId ? `tmdb:${params.tmdbId}` : `title:${normTitle}`;
+    let showId = this.gestdownShowCache.get(cacheKey);
+    if (!showId) {
+      const searchRes = await this.get(`https://api.gestdown.info/shows/search/${encodeURIComponent(title)}`, {
+        headers,
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!searchRes.ok) {
+        if (searchRes.status === 404) {
+          this.nothingSince.set(`gdshow:${normTitle}`, Date.now());
+          if (this.nothingSince.size > 2000) this.nothingSince.delete(this.nothingSince.keys().next().value!);
+        }
+        return [];
+      }
+      let data: { shows?: Array<{ id?: string; name?: string; tmdbId?: number | null }> };
+      try {
+        data = JSON.parse(await pageText(searchRes)) as {
+          shows?: Array<{ id?: string; name?: string; tmdbId?: number | null }>;
+        };
+      } catch {
+        this.nothingSince.set(`gdshow:${normTitle}`, Date.now());
+        if (this.nothingSince.size > 2000) this.nothingSince.delete(this.nothingSince.keys().next().value!);
+        return [];
+      }
+      const shows = data.shows ?? [];
+      const wantedTmdb = params.tmdbId !== undefined ? Number(params.tmdbId) : NaN;
+      const match =
+        (Number.isFinite(wantedTmdb) ? shows.find((s) => s.tmdbId === wantedTmdb) : undefined) ??
+        shows.find((s) => normalizeSearchTitle(s.name ?? "") === normTitle);
+      if (!match?.id) {
+        this.nothingSince.set(`gdshow:${normTitle}`, Date.now());
+        if (this.nothingSince.size > 2000) this.nothingSince.delete(this.nothingSince.keys().next().value!);
+        return [];
+      }
+      showId = match.id;
+      remember(this.gestdownShowCache, cacheKey, showId, 500);
+    }
+
+    type GestdownSub = {
+      subtitleId?: string;
+      version?: string;
+      completed?: boolean;
+      hearingImpaired?: boolean;
+      corrected?: boolean;
+      hd?: boolean;
+      downloadUri?: string;
+      language?: string;
+      downloadCount?: number;
+      release?: string | null;
+    };
+
+    const langLists = await Promise.all(
+      (["en", "ro"] as const).map(async (langCode) => {
+        try {
+          const res = await this.get(
+            `https://api.gestdown.info/subtitles/get/${encodeURIComponent(showId)}/${season}/${episode}/${langCode}`,
+            { headers, signal: AbortSignal.timeout(3000) },
+          );
+          if (!res.ok) return { langCode, subs: [] as GestdownSub[] };
+          const json = JSON.parse(await pageText(res)) as { matchingSubtitles?: GestdownSub[] };
+          const raw = (json.matchingSubtitles ?? []).filter((s) => Boolean(s.downloadUri));
+          const completed = raw.filter((s) => s.completed === true);
+          const pool = completed.length > 0 ? completed : raw;
+          pool.sort((a, b) => {
+            const hiDiff = Number(Boolean(a.hearingImpaired)) - Number(Boolean(b.hearingImpaired));
+            if (hiDiff !== 0) return hiDiff;
+            const hdDiff = Number(Boolean(b.hd)) - Number(Boolean(a.hd));
+            if (hdDiff !== 0) return hdDiff;
+            const corrDiff = Number(Boolean(b.corrected)) - Number(Boolean(a.corrected));
+            if (corrDiff !== 0) return corrDiff;
+            return (b.downloadCount ?? 0) - (a.downloadCount ?? 0);
+          });
+          return { langCode, subs: pool.slice(0, 2) };
+        } catch {
+          return { langCode, subs: [] as GestdownSub[] };
+        }
+      }),
+    );
+
+    const records: FallbackSubtitleRecord[] = [];
+    const downloads = langLists.flatMap(({ langCode, subs }) =>
+      subs.map(async (sub) => {
+        if (!sub.downloadUri) return;
+        const dlUrl = sub.downloadUri.startsWith("http")
+          ? sub.downloadUri
+          : `https://api.gestdown.info${sub.downloadUri.startsWith("/") ? "" : "/"}${sub.downloadUri}`;
+        try {
+          const dlRes = await this.get(dlUrl, {
+            headers: { "User-Agent": headers["User-Agent"] },
+            signal: AbortSignal.timeout(3000),
+          });
+          if (!dlRes.ok) return;
+          const buf = await readCapped(dlRes, MAX_ARCHIVE_BYTES);
+          if (!buf || buf.length < 16) return;
+          let rawText = "";
+          if (buf[0] === 0x50 && buf[1] === 0x4b) {
+            const items = extractSubtitlesFromZip(buf).filter((i) => !/__macosx\//i.test(i.name));
+            rawText = items[0]?.text ?? "";
+          } else {
+            rawText = buf.toString("utf8");
+          }
+          if (!rawText.includes("-->")) return;
+          const vtt = srtToVtt(rawText);
+          const relParts = [sub.version, sub.release, sub.hd ? "1080p" : "", sub.hearingImpaired ? "SDH" : ""].filter(Boolean);
+          const rel = relParts.join(" ").trim();
+          const langDisplay = langCode === "ro" ? "Romanian" : "English";
+          const label = rel ? `${langDisplay} · ${rel}` : `${langDisplay} · Addic7ed`;
+          const keyPart = sub.subtitleId ?? mark(dlUrl);
+          records.push({
+            id: `gd_${mark(`${showId}_${keyPart}`)}_s${season}e${episode}_${langCode}-gestdown`,
+            label: label.slice(0, 100),
+            lang: langCode,
+            vtt,
+            source: "gestdown",
+            season,
+            episode,
+          });
+        } catch {
+          // ignore failed download
+        }
+      }),
+    );
+    await Promise.allSettled(downloads);
+    return records;
+  }
+
+  async fetchYtsMovieSubtitles(imdbId: string, _title?: string): Promise<FallbackSubtitleRecord[]> {
+    const cleanImdb = imdbId.startsWith("tt") ? imdbId : `tt${imdbId}`;
+    const headers = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
+    let html = "";
+    let usedMirror = false;
+
+    try {
+      const res = await this.get(`https://yts-subs.com/movie-imdb/${encodeURIComponent(cleanImdb)}`, {
+        headers,
+        signal: AbortSignal.timeout(3500),
+      });
+      if (res.ok) html = await pageText(res);
+    } catch {
+      html = "";
+    }
+
+    if (!html) {
+      try {
+        const res = await this.get(`https://yifysubtitles.ch/movie-imdb/${encodeURIComponent(cleanImdb)}`, {
+          headers,
+          signal: AbortSignal.timeout(3500),
+        });
+        if (res.ok) {
+          html = await pageText(res);
+          usedMirror = true;
+        }
+      } catch {
+        html = "";
+      }
+    }
+    if (!html) return [];
+
+    type YtsCandidate = {
+      lang: "en" | "ro";
+      slug: string;
+      release: string;
+      rating: number;
+      hi: boolean;
+      qualityPrio: number;
+    };
+
+    const byLang: Record<"en" | "ro", YtsCandidate[]> = { en: [], ro: [] };
+    for (const row of html.matchAll(/<tr[^>]*data-id=['"]\d+['"][^>]*>([\s\S]*?)<\/tr>/gi)) {
+      const body = row[1] ?? "";
+      const langRaw = body.match(/<span[^>]*class=['"][^'"]*sub-lang[^'"]*['"][^>]*>([^<]+)<\/span>/i)?.[1]?.trim().toLowerCase() ?? "";
+      const lang: "en" | "ro" | undefined = langRaw.includes("english")
+        ? "en"
+        : (langRaw.includes("romanian") || langRaw.includes("română"))
+          ? "ro"
+          : undefined;
+      if (!lang) continue;
+
+      const linkMatch = body.match(/<a[^>]*href=['"]\/subtitles\/([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/i);
+      if (!linkMatch?.[1]) continue;
+      const slug = linkMatch[1].trim();
+      const rawRel = linkMatch[2]!
+        .replace(/<span[^>]*class=['"][^'"]*text-muted[^'"]*['"][^>]*>[\s\S]*?<\/span>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const ratingStr = body.match(/<span[^>]*class=['"][^'"]*label[^'"]*['"][^>]*>\s*(-?\d+)\s*<\/span>/i)?.[1];
+      const rating = ratingStr ? Number(ratingStr) : 0;
+      const hi = /\b(?:hi|hearing[\s.-]*impaired|sdh)\b/i.test(body) || /\b(?:hi|sdh)\b/i.test(rawRel);
+      const low = rawRel.toLowerCase();
+      const qualityPrio = /\b(?:bluray|blu-ray|web-?dl|webrip|remux)\b/.test(low)
+        ? 0
+        : /\b(?:cam|hdcam|ts|telesync|dvdscr|r5)\b/.test(low)
+          ? 2
+          : 1;
+
+      byLang[lang].push({ lang, slug, release: rawRel || slug, rating, hi, qualityPrio });
+    }
+
+    const picked: YtsCandidate[] = [];
+    for (const lang of ["en", "ro"] as const) {
+      const list = byLang[lang];
+      if (list.length === 0) continue;
+      const nonHi = list.filter((c) => !c.hi);
+      const pool = nonHi.length > 0 ? nonHi : list;
+      pool.sort((a, b) => {
+        if (a.qualityPrio !== b.qualityPrio) return a.qualityPrio - b.qualityPrio;
+        return b.rating - a.rating;
+      });
+      picked.push(...pool.slice(0, 2));
+    }
+    if (picked.length === 0) return [];
+
+    const records: FallbackSubtitleRecord[] = [];
+    await Promise.allSettled(
+      picked.map(async (cand) => {
+        const zipUrl = usedMirror
+          ? `https://yifysubtitles.ch/subtitle/${cand.slug}.zip`
+          : `https://subtitles.yts-subs.com/subtitles/${cand.slug}.zip`;
+        try {
+          const zipRes = await this.get(zipUrl, { headers, signal: AbortSignal.timeout(4000) });
+          if (!zipRes.ok) return;
+          const buf = await readCapped(zipRes, MAX_ARCHIVE_BYTES);
+          if (!buf || buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) return;
+          const items = extractSubtitlesFromZip(buf).filter((i) => !/__macosx\//i.test(i.name));
+          const subItem = items.find((i) => i.text.includes("-->"));
+          if (!subItem) return;
+          const vtt = srtToVtt(subItem.text);
+          const cleanName = cand.release.replace(/\.(srt|vtt)$/i, "").trim();
+          const langDisplay = cand.lang === "ro" ? "Romanian" : "English";
+          records.push({
+            id: `yts_${mark(cleanImdb)}_${cand.lang}_${mark(cand.slug)}-yts`,
+            label: `${langDisplay} · ${cleanName}`.slice(0, 100),
+            lang: cand.lang,
+            vtt,
+            source: "yts",
+          });
+        } catch {
+          // ignore
+        }
+      }),
+    );
+    return records;
+  }
+
   async fetchTVSubtitlesSeason(title: string, season: number): Promise<FallbackSubtitleRecord[]> {
     const records: FallbackSubtitleRecord[] = [];
     const normTitle = normalizeSearchTitle(title);
@@ -202,7 +545,7 @@ export class FallbackSubtitleManager {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
       },
       body: `qs=${encodeURIComponent(normTitle)}`,
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(2000),
     });
     if (!searchRes.ok) return [];
     const searchHtml = await pageText(searchRes);
@@ -223,7 +566,7 @@ export class FallbackSubtitleManager {
     const seasonUrl = `http://www.tvsubtitles.net/tvshow-${showId}-${season}.html`;
     const seasonRes = await this.get(seasonUrl, {
       headers: { "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(2000),
     });
     if (!seasonRes.ok) return [];
     const seasonHtml = await pageText(seasonRes);
@@ -242,7 +585,7 @@ export class FallbackSubtitleManager {
         const packPageUrl = `http://www.tvsubtitles.net/subtitle-${p[1]}-${p[2]}-${rawLang}.html`;
         const packRes = await this.get(packPageUrl, {
           headers: { "User-Agent": "Mozilla/5.0" },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(2000),
         });
         if (!packRes.ok) return;
         const packHtml = await pageText(packRes);
@@ -256,7 +599,7 @@ export class FallbackSubtitleManager {
         const zipUrl = `http://www.tvsubtitles.net/files/seasons/${encodeURIComponent(zipFilename)}`;
         const zipRes = await this.get(zipUrl, {
           headers: { "User-Agent": "Mozilla/5.0" },
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(3000),
         });
         if (!zipRes.ok) return;
 

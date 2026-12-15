@@ -32,7 +32,7 @@ async function start({ withBook = true }: { withBook?: boolean } = {}) {
   };
   const hub = new PushHub(store, sender);
   const book = await TitleNoticeBook.open({ persistence: new MemoryPersistence(), source, followers: () => followersOf(store), now: () => clock.now, flushMs: 0 });
-  book.onTell((profile) => void hub.titleNotice(profile));
+  book.onTell((profile, notices) => void hub.titleNotice(profile, notices));
   const app = Fastify();
   apps.push(app);
   titleNoticeRoutes(
@@ -106,7 +106,22 @@ describe("the notices, asked for by a screen", () => {
     await book.look();
     expect((await ana.call("GET")).items).toMatchObject([{ id: "tv-7", what: "episode", title: "The Show", season: 1, episode: 6, read: false }]);
     await hub.settled();
-    expect(sent).toEqual([{ token: "ana-phone-token-0000000000", data: { kind: "title", name: "", friend: "", profile: ana.id }, collapseKey: "title", ttlSeconds: 86_400 }]);
+    expect(sent).toEqual([
+      {
+        token: "ana-phone-token-0000000000",
+        data: {
+          kind: "title",
+          name: "The Show · S1 E6",
+          title: "The Show",
+          body: "New episode: Season 1, Episode 6",
+          noticeId: "tv-7",
+          friend: "title-tv-7",
+          profile: ana.id,
+        },
+        collapseKey: "title-tv-7",
+        ttlSeconds: 86_400,
+      },
+    ]);
 
     expect((await app.inject({ method: "GET", url: ana.url })).statusCode).toBe(401);
     expect((await app.inject({ method: "GET", url: ana.url, headers: { cookie: `${COOKIE}=nobody` } })).statusCode).toBe(401);

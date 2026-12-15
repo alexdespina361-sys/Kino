@@ -22,8 +22,8 @@ export const PLAN_KEEP_AFTER_MS = 2 * 3600 * 1000;
 export const PLAN_SETTLE_AHEAD_MS = 30 * 60 * 1000;
 export const ACTIVITY_KEEP_MS = 14 * 24 * 3600 * 1000;
 export const ACTIVITY_MIN_SECONDS = 60;
-export const ACTIVITY_PER_FRIEND = 4;
-export const ACTIVITY_MAX = 30;
+export const ACTIVITY_PER_FRIEND = 12;
+export const ACTIVITY_MAX = 60;
 export const WATCHING_NOW_MS = 15 * 60 * 1000;
 export const ONLINE_MS = 90_000;
 

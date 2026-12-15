@@ -808,4 +808,13 @@ describe("a child's profile (`PageData.child`)", () => {
     expect(gridOf({ kind: "category", rowId: "c2" }, all)).toBeNull();
     expect(gridOf({ kind: "category", rowId: "c1" }, all)?.entries.map((entry) => entry.id)).toEqual(["kid"]);
   });
+
+  it("includes the Friends are watching row on Home after Continue watching, and hides it on section and Kids pages", () => {
+    const friendsActivity = [{ id: "watched:pro_sam:k1", title: "Severance", url: "https://x.example/95", note: "Sam · S2:E5" }];
+    const home = rowsOfPage("home", data({ rows: shelves, progress: [card("x", { position: 200, duration: 2400 })], friendsActivity }));
+    expect(home.slice(0, 2).map((row) => row.id)).toEqual(["continue", "friends-watching"]);
+    expect(home[1]).toMatchObject({ layout: "wide", title: t("friends.watchingRow"), entries: friendsActivity });
+    expect(rowsOfPage("movies", data({ rows: shelves, friendsActivity })).some((row) => row.id === "friends-watching")).toBe(false);
+    expect(rowsOfPage("home", data({ rows: shelves, friendsActivity, child: gate([]) })).some((row) => row.id === "friends-watching")).toBe(false);
+  });
 });

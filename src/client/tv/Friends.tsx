@@ -23,6 +23,7 @@ import { CopyCode } from "../shared/CopyLink";
 import { BellIcon, CheckIcon, ClockIcon, CloseIcon, PlayIcon, PlusIcon, SearchIcon, UsersIcon } from "../shared/icons";
 import { linkCodeOf, typedLinkCode } from "../shared/launch";
 import { QrCode } from "../shared/QrCode";
+import { TvKeyboardButton } from "./TvKeyboard";
 import { BACK_MS, stillScreen, useSwipeAway } from "../shared/swipe";
 import { BackButton, Screen } from "./Idle";
 import type { Entry } from "./pages";
@@ -253,19 +254,31 @@ function TypeCode({ onBack, onDone }: { onBack: () => void; onDone: () => void }
       <form className="auth-form auth-tv" onSubmit={(event) => event.preventDefault()} noValidate>
         <label className="auth-field">
           <span>{t("friends.codeLabel")}</span>
-          <input
-            className="tv-link-input"
-            data-testid="tv-friend-code-input"
-            data-nav
-            autoComplete="off"
-            autoCapitalize="characters"
-            autoCorrect="off"
-            spellCheck={false}
-            maxLength={9}
-            placeholder="ABCD-2345"
-            value={typed}
-            onChange={(event) => setTyped(typedLinkCode(event.target.value))}
-          />
+          <div className="tv-kbd-wrap">
+            <input
+              className="tv-link-input"
+              data-testid="tv-friend-code-input"
+              data-nav
+              autoComplete="off"
+              autoCapitalize="characters"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={9}
+              placeholder="ABCD-2345"
+              value={typed}
+              onChange={(event) => setTyped(typedLinkCode(event.target.value))}
+            />
+            <TvKeyboardButton
+              mode="code"
+              label={t("friends.codeLabel")}
+              value={typed}
+              onChange={(next) => setTyped(typedLinkCode(next))}
+              format={typedLinkCode}
+              maxLength={9}
+              placeholder="ABCD-2345"
+              testId="tv-friend-code-kbd"
+            />
+          </div>
         </label>
       </form>
       {code && <TypedCode key={code} code={code} onDone={onDone} />}
@@ -324,22 +337,37 @@ function TypeTag({ onBack, onDone }: { onBack: () => void; onDone: () => void })
       >
         <label className="auth-field">
           <span>{t("friends.tagLabel")}</span>
-          <input
-            className="tv-tag-input"
-            data-testid="tv-friend-tag-input"
-            data-nav
-            autoComplete="off"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            maxLength={30}
-            placeholder={t("friends.tagPlaceholder")}
-            value={typed}
-            onChange={(event) => {
-              setTyped(event.target.value);
-              setLooked("");
-            }}
-          />
+          <div className="tv-kbd-wrap">
+            <input
+              className="tv-tag-input"
+              data-testid="tv-friend-tag-input"
+              data-nav
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={30}
+              placeholder={t("friends.tagPlaceholder")}
+              value={typed}
+              onChange={(event) => {
+                setTyped(event.target.value);
+                setLooked("");
+              }}
+            />
+            <TvKeyboardButton
+              mode="tag"
+              label={t("friends.tagLabel")}
+              value={typed}
+              onChange={(next) => {
+                setTyped(next);
+                setLooked("");
+              }}
+              onSubmit={find}
+              maxLength={30}
+              placeholder={t("friends.tagPlaceholder")}
+              testId="tv-friend-tag-kbd"
+            />
+          </div>
         </label>
       </form>
       {looked && <TaggedFriend key={looked} text={looked} onDone={onDone} />}
@@ -857,6 +885,20 @@ export function FriendSettingsTv({ onClose }: { onClose: () => void }) {
             <span className="tv-switch" aria-hidden="true" />
           </button>
         )}
+        <button
+          className="tv-switch-row"
+          role="switch"
+          aria-checked={settings.friendsLivePush !== false}
+          onClick={() => {
+            set("friendsLivePush", settings.friendsLivePush === false ? undefined : false);
+            account.syncNow();
+          }}
+          data-nav
+          data-testid="tv-friends-live-push"
+        >
+          <span>{t("friends.livePush")}</span>
+          <span className="tv-switch" aria-hidden="true" />
+        </button>
       </div>
       <p className="tv-hint tv-friend-help" data-testid="tv-friends-give-hint">
         {t("friends.switchGiveHint")}

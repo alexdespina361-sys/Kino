@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultSyncMode, describeTrack, isPlainTrack, parsePrefs, pickBaseSubtitleTrack, pickTrack, serializePrefs } from "./prefs";
+import { defaultSyncMode, describeTrack, isPlainTrack, parsePrefs, pickBaseSubtitleTrack, pickDefaultAudioTrack, pickTrack, serializePrefs } from "./prefs";
 
 describe("defaultSyncMode", () => {
   it("is Light on a weaker screen: 4 threads or fewer, or 4 GB or less", () => {
@@ -97,20 +97,28 @@ describe("pickBaseSubtitleTrack", () => {
     { id: 4, label: "Română", lang: "ro" },
   ];
 
-  it("for an anime starts with the plain versions the menu calls Version 1, 2, 3, the first of them, before any named release", () => {
-    expect(pickBaseSubtitleTrack(anime, undefined, { plainFirst: true })).toBe(1);
-    expect(pickBaseSubtitleTrack(anime, undefined, { chosen: ["ro"], plainFirst: true })).toBe(4);
-    expect(pickBaseSubtitleTrack(anime, { lang: "en", label: "English · Frieren.S01E04.1080p.WEB.H264" }, { plainFirst: true })).toBe(1);
+  it("starts with the plain versions the menu calls Version 1, 2, 3, the first of them, before any named release", () => {
+    expect(pickBaseSubtitleTrack(anime)).toBe(1);
+    expect(pickBaseSubtitleTrack(anime, undefined, { chosen: ["ro"] })).toBe(4);
+    expect(pickBaseSubtitleTrack(anime, { lang: "en", label: "English · Frieren.S01E04.1080p.WEB.H264" })).toBe(1);
   });
 
-  it("for an anime still keeps the exact version the viewer chose, and takes the best release when there is no plain version", () => {
-    expect(pickBaseSubtitleTrack(anime, { lang: "en", label: "English · Frieren.S01E05.1080p.WEB.H264" }, { plainFirst: true })).toBe(0);
-    expect(pickBaseSubtitleTrack([anime[0]!, anime[3]!], undefined, { plainFirst: true })).toBe(0);
+  it("still keeps the exact version the viewer chose, and takes the best release when there is no plain version", () => {
+    expect(pickBaseSubtitleTrack(anime, { lang: "en", label: "English · Frieren.S01E05.1080p.WEB.H264" })).toBe(0);
+    expect(pickBaseSubtitleTrack([anime[0]!, anime[3]!])).toBe(0);
   });
 
-  it("for anything else keeps picking the best release as before", () => {
-    expect(pickBaseSubtitleTrack(anime)).toBe(0);
-    expect(pickBaseSubtitleTrack(anime, undefined, { chosen: ["ro"] })).toBe(3);
+  it("prefers Kino Official even over a plain Version 1 track", () => {
+    const withOfficial = [
+      { id: 0, label: "English", lang: "en" },
+      { id: 1, label: "English · Kino Official", lang: "en" },
+    ];
+    expect(pickBaseSubtitleTrack(withOfficial)).toBe(1);
+  });
+
+  it("can explicitly disable plainFirst with plainFirst: false to take the release instead", () => {
+    expect(pickBaseSubtitleTrack(anime, undefined, { plainFirst: false })).toBe(0);
+    expect(pickBaseSubtitleTrack(anime, undefined, { chosen: ["ro"], plainFirst: false })).toBe(3);
   });
 });
 
@@ -155,3 +163,40 @@ describe("prefs storage", () => {
     expect(parsePrefs('{"captionStyle":{"color":"plaid"}}')).toEqual({});
   });
 });
+
+describe("pickDefaultAudioTrack", () => {
+  it("switches away from Italian default audio to English or Original when available", () => {
+    expect(
+      pickDefaultAudioTrack(
+        [
+          { id: 0, label: "Italiano", lang: "it" },
+          { id: 1, label: "English", lang: "en" },
+        ],
+        0,
+      ),
+    ).toBe(1);
+    expect(
+      pickDefaultAudioTrack(
+        [
+          { id: 0, label: "ITA", lang: undefined },
+          { id: 1, label: "Original", lang: "ja" },
+          { id: 2, label: "English", lang: "en" },
+        ],
+        0,
+      ),
+    ).toBe(1);
+  });
+
+  it("leaves non-Italian defaults untouched", () => {
+    expect(
+      pickDefaultAudioTrack(
+        [
+          { id: 0, label: "Japanese", lang: "ja" },
+          { id: 1, label: "English", lang: "en" },
+        ],
+        0,
+      ),
+    ).toBeUndefined();
+  });
+});
+

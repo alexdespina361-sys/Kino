@@ -45,10 +45,18 @@ export interface HiAnimeStreamResult {
   };
 }
 
+export interface ArmEntry {
+  myanimelist?: number | null;
+  media?: string | null;
+  "themoviedb-season"?: number | null;
+}
+
+const MAX_ARM_CACHE = 500;
 const searchCache = new Map<string, { expires: number; results: HiAnimeSearchResult[] }>();
 const episodeCache = new Map<string, { expires: number; episodes: HiAnimeEpisode[] }>();
 const serverCache = new Map<string, { expires: number; servers: HiAnimeServerInfo[] }>();
 const airedCache = new Map<string, { expires: number; time: number | null }>();
+const armCache = new Map<string, { expires: number; entries: ArmEntry[] }>();
 
 export function deobfuscateZokoBlob(blob: string): string {
   const buf = Buffer.from(blob, "base64");
@@ -371,19 +379,45 @@ export async function resolveHiAnimeEpisodeStream(
 
   let primaryServer: HiAnimeServerInfo | undefined;
   let primaryResult: HiAnimeStreamResult | null = null;
+  let alternate: { stream: HiAnimeStreamResult; embedUrl: string; type: "sub" | "dub" } | undefined;
   const triedUrls = new Set<string>();
 
-  for (const candidate of rankedPrimary) {
-    if (triedUrls.has(candidate.embedUrl)) continue;
-    triedUrls.add(candidate.embedUrl);
-    try {
-      const extracted = await extractZokoStream(candidate.embedUrl, fetcher);
-      if (extracted) {
-        primaryServer = candidate;
-        primaryResult = extracted;
-        break;
+  // Fast-path: fetch primary and alternate (sub & dub) concurrently in parallel
+  const primaryCandidate = rankedPrimary[0];
+  const otherCandidate = zokoServers.find((s) => s.type !== mode && s.embedUrl !== primaryCandidate?.embedUrl);
+
+  if (primaryCandidate) {
+    triedUrls.add(primaryCandidate.embedUrl);
+    if (otherCandidate) triedUrls.add(otherCandidate.embedUrl);
+
+    const [primRes, altRes] = await Promise.all([
+      extractZokoStream(primaryCandidate.embedUrl, fetcher).catch(() => null),
+      otherCandidate ? extractZokoStream(otherCandidate.embedUrl, fetcher).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    if (primRes) {
+      primaryServer = primaryCandidate;
+      primaryResult = primRes;
+    }
+    if (altRes && otherCandidate) {
+      alternate = { stream: altRes, embedUrl: otherCandidate.embedUrl, type: otherCandidate.type };
+    }
+  }
+
+  // Fallback loop if parallel probe did not succeed
+  if (!primaryServer || !primaryResult) {
+    for (const candidate of rankedPrimary) {
+      if (triedUrls.has(candidate.embedUrl)) continue;
+      triedUrls.add(candidate.embedUrl);
+      try {
+        const extracted = await extractZokoStream(candidate.embedUrl, fetcher);
+        if (extracted) {
+          primaryServer = candidate;
+          primaryResult = extracted;
+          break;
+        }
+      } catch {
       }
-    } catch {
     }
   }
 
@@ -392,19 +426,19 @@ export async function resolveHiAnimeEpisodeStream(
   }
 
   const otherMode = primaryServer.type === "dub" ? "sub" : "dub";
-  let alternate: { stream: HiAnimeStreamResult; embedUrl: string; type: "sub" | "dub" } | undefined;
-  const rankedOther = zokoServers.filter((s) => s.type === otherMode);
-
-  for (const otherServer of rankedOther) {
-    if (triedUrls.has(otherServer.embedUrl)) continue;
-    triedUrls.add(otherServer.embedUrl);
-    try {
-      const otherRes = await extractZokoStream(otherServer.embedUrl, fetcher);
-      if (otherRes) {
-        alternate = { stream: otherRes, embedUrl: otherServer.embedUrl, type: otherMode };
-        break;
+  if (!alternate) {
+    const rankedOther = zokoServers.filter((s) => s.type === otherMode);
+    for (const otherServer of rankedOther) {
+      if (triedUrls.has(otherServer.embedUrl)) continue;
+      triedUrls.add(otherServer.embedUrl);
+      try {
+        const otherRes = await extractZokoStream(otherServer.embedUrl, fetcher);
+        if (otherRes) {
+          alternate = { stream: otherRes, embedUrl: otherServer.embedUrl, type: otherMode };
+          break;
+        }
+      } catch {
       }
-    } catch {
     }
   }
 
@@ -420,4 +454,121 @@ export async function resolveHiAnimeEpisodeStream(
     alternate,
     altDubStream,
   };
+}
+
+export async function lookupArmMalIds(
+  tmdbId: string,
+  options: { isTv: boolean; season?: number; fetcher?: typeof fetch },
+): Promise<{ malIds: number[]; seasonMatched: boolean }> {
+  const fetcher = options.fetcher ?? providerFetch();
+  const cached = armCache.get(tmdbId);
+  let entries: ArmEntry[];
+  if (cached && cached.expires > Date.now()) {
+    entries = cached.entries;
+  } else {
+    try {
+      const res = await fetcher(`https://arm.haglund.dev/api/v2/themoviedb?id=${encodeURIComponent(tmdbId)}`, {
+        headers: { Accept: "application/json", "User-Agent": UA },
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!res.ok) return { malIds: [], seasonMatched: false };
+      const parsed = await res.json();
+      entries = Array.isArray(parsed) ? (parsed as ArmEntry[]) : [];
+      remember(armCache, tmdbId, { expires: Date.now() + 6 * CACHE_TTL_MS, entries }, MAX_ARM_CACHE);
+    } catch {
+      return { malIds: [], seasonMatched: false };
+    }
+  }
+
+  const valid = entries.filter((e): e is ArmEntry & { myanimelist: number } => typeof e.myanimelist === "number" && e.myanimelist > 0);
+  if (valid.length === 0) return { malIds: [], seasonMatched: false };
+
+  const dedupIds = (list: Array<ArmEntry & { myanimelist: number }>) => {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    for (const item of list) {
+      if (!seen.has(item.myanimelist)) {
+        seen.add(item.myanimelist);
+        out.push(item.myanimelist);
+      }
+    }
+    return out;
+  };
+
+  if (!options.isTv) {
+    const movies = valid.filter((e) => (e.media || "").toUpperCase() === "MOVIE");
+    const chosen = dedupIds(movies.length > 0 ? movies : valid);
+    return { malIds: chosen, seasonMatched: chosen.length > 0 };
+  }
+
+  const season = options.season ?? 1;
+  const seasonMatches = valid
+    .filter((e) => {
+      const m = (e.media || "").toUpperCase();
+      return e["themoviedb-season"] === season && m !== "OVA" && m !== "MOVIE" && m !== "ONA";
+    })
+    .sort((a, b) => {
+      const aTv = (a.media || "").toUpperCase() === "TV" ? 0 : 1;
+      const bTv = (b.media || "").toUpperCase() === "TV" ? 0 : 1;
+      return aTv - bTv;
+    });
+
+  if (seasonMatches.length > 0) {
+    return { malIds: dedupIds(seasonMatches), seasonMatched: true };
+  }
+
+  const hasAnyNumericSeason = entries.some(
+    (e) => (e.media || "").toUpperCase() === "TV" && typeof e["themoviedb-season"] === "number",
+  );
+  if (!hasAnyNumericSeason) {
+    const continuousTv = valid.filter((e) => (e.media || "").toUpperCase() === "TV" && e["themoviedb-season"] == null);
+    if (continuousTv.length > 0) {
+      return { malIds: dedupIds(continuousTv), seasonMatched: false };
+    }
+  }
+
+  return { malIds: [], seasonMatched: false };
+}
+
+export async function resolveZokoDirectMal(
+  malId: number,
+  episodeNum: number,
+  options: { mode?: "sub" | "dub"; fetcher?: typeof fetch } = {},
+): Promise<ResolvedHiAnimeStream | null> {
+  const fetcher = options.fetcher ?? providerFetch();
+  const mode = options.mode ?? "sub";
+  const subUrl = `https://zokoanime.video/stream/mal/${malId}/${episodeNum}/sub`;
+  const dubUrl = `https://zokoanime.video/stream/mal/${malId}/${episodeNum}/dub`;
+  const primaryType: "sub" | "dub" = mode;
+  const altType: "sub" | "dub" = mode === "dub" ? "sub" : "dub";
+  const primaryUrl = primaryType === "dub" ? dubUrl : subUrl;
+  const altUrl = altType === "dub" ? dubUrl : subUrl;
+
+  const [primaryRes, altRes] = await Promise.all([
+    extractZokoStream(primaryUrl, fetcher).catch(() => null),
+    extractZokoStream(altUrl, fetcher).catch(() => null),
+  ]);
+
+  if (primaryRes) {
+    const alternate = altRes ? { stream: altRes, embedUrl: altUrl, type: altType } : undefined;
+    const altDubStream =
+      primaryType === "sub" && altRes ? { stream: altRes, embedUrl: altUrl } : undefined;
+    return {
+      stream: primaryRes,
+      embedUrl: primaryUrl,
+      type: primaryType,
+      alternate,
+      altDubStream,
+    };
+  }
+
+  if (altRes) {
+    return {
+      stream: altRes,
+      embedUrl: altUrl,
+      type: altType,
+    };
+  }
+
+  return null;
 }

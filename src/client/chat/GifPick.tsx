@@ -5,6 +5,7 @@ import { useSavedPictures } from "./saved";
 import { SavedPictures } from "./SavedPick";
 import type { ChatSession } from "./useChat";
 import { useGifSearch, type GifSearch } from "./useGifs";
+import { TvKeyboardButton } from "../tv/TvKeyboard";
 
 const send = async (session: ChatSession, gif: Gif): Promise<boolean> => {
   const checked = checkChatText(gif.sent);
@@ -79,7 +80,22 @@ export function GifPane({ gifKey, session, tv, nav, onSent }: { gifKey: string; 
   const withSaved = search.query.trim() === "" && saved.gifs.length > 0;
   return (
     <div className={`${prefix}-gif-pane`} data-testid={`${prefix}-gif-pane`}>
-      <GifSearchBox search={search} className={`${prefix}-gif-search`} testId={`${prefix}-gif-search`} />
+      {tv ? (
+        <div className="tv-kbd-wrap">
+          <GifSearchBox search={search} className={`${prefix}-gif-search`} testId={`${prefix}-gif-search`} />
+          <TvKeyboardButton
+            mode="text"
+            label={t("chat.gifSearch")}
+            value={search.query}
+            onChange={(next) => search.setQuery(next.slice(0, 100))}
+            maxLength={100}
+            placeholder={t("chat.gifSearch")}
+            testId="tv-chat-gif-kbd"
+          />
+        </div>
+      ) : (
+        <GifSearchBox search={search} className={`${prefix}-gif-search`} testId={`${prefix}-gif-search`} />
+      )}
       <div className={`${prefix}-gif-list${withSaved ? " with-saved" : ""}`} data-testid={`${prefix}-gif-list`}>
         {withSaved && (
           <>
