@@ -1,3 +1,4 @@
+import { createDecipheriv } from "node:crypto";
 import { isHttpUrl, languageName, normalizeLang, releaseRank, MAX_ALTERNATES, type AlternateSource, type EpisodeRef, type NextEpisode, type SeriesInfo, type SubtitleTrack } from "../../../shared";
 import { withAnimeHint, sourceSkipTimes, type AnimeFacts } from "../../anime/hint";
 import { remember } from "../../boundedMap";
@@ -279,10 +280,10 @@ export async function resolveVidLinkStream(
       try {
         const parsed = new URL(raw);
         const host = parsed.hostname.toLowerCase();
-        if (host === "fzmovies.cms" || host.endsWith(".fzmovies.cms")) return true;
+        if (/(?:^|\.)fzmovies\./i.test(host)) return true;
         if (host === "ailok.pe" || host.endsWith(".ailok.pe")) return true;
         const path = parsed.pathname.toLowerCase();
-        if (path.endsWith(".mpd") || path.includes(".html") || path.includes("/info/")) return true;
+        if (path.endsWith(".mpd") || /\.html?(?:$|[?#_-])/i.test(path) || path.includes(".html") || path.includes("/info/")) return true;
         return false;
       } catch {
         return true;
@@ -424,109 +425,265 @@ export async function resolveVixSrcStream(
     const masterPlaylistUrl = `${playlistBase}${sep}token=${encodeURIComponent(token)}&expires=${encodeURIComponent(expires)}${canPlayFhd ? "&h=1" : ""}`;
     if (!isHttpUrl(masterPlaylistUrl)) return null;
 
-    const plRes = await get(masterPlaylistUrl, {
-      headers: {
-        "user-agent": UA,
-        referer: embedUrl,
-      },
-      signal: AbortSignal.timeout(Math.min(timeoutMs, 3000)),
-    });
-    if (!plRes.ok) return null;
-    const m3u8 = await plRes.text();
-    if (!m3u8.includes("#EXTM3U")) return null;
-
-    const subLines = m3u8.match(/#EXT-X-MEDIA:TYPE=SUBTITLES[^\r\n]*/g) ?? [];
-    const audioLangs = [...m3u8.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\r\n]*?LANGUAGE="([^"]+)"/gi)]
-      .map((m) => (normalizeLang(m[1] ?? "") || m[1] || "").toLowerCase())
-      .filter(Boolean);
-
-    const orig = normalizeLang(originalLang);
-    if (orig && orig !== "it") {
-      if (audioLangs.length > 0 && audioLangs.every((l) => l === "it")) {
-        return null;
-      }
-      if (
-        audioLangs.length === 0 &&
-        subLines.some((line) => {
-          const name = line.match(/NAME="([^"]+)"/)?.[1] ?? "";
-          const rawLang = line.match(/LANGUAGE="([^"]+)"/)?.[1] ?? "";
-          const langCode = (normalizeLang(rawLang) || rawLang).toLowerCase();
-          return /(?:^|[^a-z])it(?:a)?[-_\s]?forced\b/i.test(name) || (langCode === "it" && /\bFORCED=YES\b|\bforced\b/i.test(line));
-        })
-      ) {
-        return null;
-      }
-    }
-
-    const unwrapVixSubUrl = async (subUri: string): Promise<string | null> => {
-      try {
-        const parsed = new URL(subUri);
-        const pathLower = parsed.pathname.toLowerCase();
-        const isDirectSub =
-          (pathLower.endsWith(".vtt") || pathLower.endsWith(".srt")) &&
-          !subUri.includes(".m3u8") &&
-          !/[?&]type=subtitle\b/i.test(subUri);
-        if (isDirectSub) return subUri;
-
-        const subRes = await get(subUri, {
-          headers: { "user-agent": UA, referer: embedUrl },
-          signal: AbortSignal.timeout(Math.min(timeoutMs, 2000)),
-        });
-        if (!subRes.ok) return null;
-        const body = await subRes.text();
-        if (/^WEBVTT/i.test(body.trimStart())) return subUri;
-        if (!body.includes("#EXTM3U")) return null;
-        const lines = body
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith("#"));
-        const directLine = lines.find((l) => /\.vtt(?:$|[?#])|\.srt(?:$|[?#])/i.test(l)) ?? lines[0];
-        if (!directLine) return null;
-        const resolved = new URL(directLine, subUri).href;
-        if (resolved.includes(".m3u8")) return null;
-        return resolved;
-      } catch {
-        return null;
-      }
-    };
-
-    const rawSubEntries = subLines
-      .slice(0, 30)
-      .map((line) => {
-        const name = line.match(/NAME="([^"]+)"/)?.[1] ?? "";
-        const rawLang = line.match(/LANGUAGE="([^"]+)"/)?.[1] ?? "";
-        const uri = line.match(/URI="([^"]+)"/)?.[1] ?? "";
-        return { name, rawLang, uri };
-      })
-      .filter((entry) => Boolean(entry.uri && entry.name));
-
-    const unwrappedSubs = await Promise.all(
-      rawSubEntries.map(async ({ name, rawLang, uri }) => {
-        const fullUri = new URL(uri, playlistBase).href;
-        const unwrapped = await unwrapVixSubUrl(fullUri);
-        if (!unwrapped) return null;
-        return { name, rawLang, unwrapped };
-      }),
-    );
-
     const subtitles: SubtitleTrack[] = [];
-    let subIdx = 0;
-    for (const entry of unwrappedSubs) {
-      if (!entry) continue;
-      const normLang = normalizeLang(entry.rawLang) || entry.rawLang;
-      subtitles.push({
-        id: 7000 + subIdx++,
-        url: `/api/proxy?url=${encodeURIComponent(entry.unwrapped)}&referer=${encodeURIComponent(embedUrl)}&format=vtt`,
-        label: entry.name,
-        lang: normLang,
+    let blockedItalian = false;
+    let unavailable = false;
+
+    try {
+      const plRes = await get(masterPlaylistUrl, {
+        headers: {
+          "user-agent": UA,
+          referer: embedUrl,
+          Origin: "https://vixsrc.to",
+        },
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 2500)),
       });
+      if (plRes.status === 403 || plRes.status === 404 || plRes.status === 503) {
+        void plRes.body?.cancel().catch(() => {});
+        unavailable = true;
+      } else if (plRes.ok) {
+        const m3u8 = await plRes.text();
+        if (m3u8.includes("#EXTM3U")) {
+          const subLines = m3u8.match(/#EXT-X-MEDIA:TYPE=SUBTITLES[^\r\n]*/g) ?? [];
+          const audioLangs = [...m3u8.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\r\n]*?LANGUAGE="([^"]+)"/gi)]
+            .map((m) => (normalizeLang(m[1] ?? "") || m[1] || "").toLowerCase())
+            .filter(Boolean);
+
+          const orig = normalizeLang(originalLang);
+          if (orig && orig !== "it") {
+            if (audioLangs.length > 0 && audioLangs.every((l) => l === "it")) {
+              blockedItalian = true;
+            } else if (
+              audioLangs.length === 0 &&
+              subLines.some((line) => {
+                const name = line.match(/NAME="([^"]+)"/)?.[1] ?? "";
+                const rawLang = line.match(/LANGUAGE="([^"]+)"/)?.[1] ?? "";
+                const langCode = (normalizeLang(rawLang) || rawLang).toLowerCase();
+                return /(?:^|[^a-z])it(?:a)?[-_\s]?forced\b/i.test(name) || (langCode === "it" && /\bFORCED=YES\b|\bforced\b/i.test(line));
+              })
+            ) {
+              blockedItalian = true;
+            }
+          }
+
+          if (!blockedItalian) {
+            const unwrapVixSubUrl = async (subUri: string): Promise<string | null> => {
+              try {
+                const parsed = new URL(subUri);
+                const pathLower = parsed.pathname.toLowerCase();
+                const isDirectSub =
+                  (pathLower.endsWith(".vtt") || pathLower.endsWith(".srt")) &&
+                  !subUri.includes(".m3u8") &&
+                  !/[?&]type=subtitle\b/i.test(subUri);
+                if (isDirectSub) return subUri;
+
+                const subRes = await get(subUri, {
+                  headers: { "user-agent": UA, referer: embedUrl },
+                  signal: AbortSignal.timeout(Math.min(timeoutMs, 2000)),
+                });
+                if (!subRes.ok) return null;
+                const body = await subRes.text();
+                if (/^WEBVTT/i.test(body.trimStart())) return subUri;
+                if (!body.includes("#EXTM3U")) return null;
+                const lines = body
+                  .split(/\r?\n/)
+                  .map((l) => l.trim())
+                  .filter((l) => l && !l.startsWith("#"));
+                const directLine = lines.find((l) => /\.vtt(?:$|[?#])|\.srt(?:$|[?#])/i.test(l)) ?? lines[0];
+                if (!directLine) return null;
+                const resolved = new URL(directLine, subUri).href;
+                if (resolved.includes(".m3u8")) return null;
+                return resolved;
+              } catch {
+                return null;
+              }
+            };
+
+            const rawSubEntries = subLines
+              .slice(0, 30)
+              .map((line) => {
+                const name = line.match(/NAME="([^"]+)"/)?.[1] ?? "";
+                const rawLang = line.match(/LANGUAGE="([^"]+)"/)?.[1] ?? "";
+                const uri = line.match(/URI="([^"]+)"/)?.[1] ?? "";
+                return { name, rawLang, uri };
+              })
+              .filter((entry) => Boolean(entry.uri && entry.name));
+
+            const unwrappedSubs = await Promise.all(
+              rawSubEntries.map(async ({ name, rawLang, uri }) => {
+                const fullUri = new URL(uri, playlistBase).href;
+                const unwrapped = await unwrapVixSubUrl(fullUri);
+                if (!unwrapped) return null;
+                return { name, rawLang, unwrapped };
+              }),
+            );
+
+            let subIdx = 0;
+            for (const entry of unwrappedSubs) {
+              if (!entry) continue;
+              const normLang = normalizeLang(entry.rawLang) || entry.rawLang;
+              subtitles.push({
+                id: 7000 + subIdx++,
+                url: `/api/proxy?url=${encodeURIComponent(entry.unwrapped)}&referer=${encodeURIComponent(embedUrl)}&format=vtt`,
+                label: entry.name,
+                lang: normLang,
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Subtitle parse failure should not block video playback
     }
+
+    if (blockedItalian || unavailable) return null;
 
     return {
       streamUrl: masterPlaylistUrl,
       embedUrl,
       type: "hls",
       subtitles,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface VidRockResolvedStream {
+  streamUrl: string;
+  referer: string;
+  type: "hls";
+  alternates: Array<{ label: string; url: string; referer: string; type: "hls" }>;
+}
+
+const VIDROCK_KEY = Buffer.from("7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f", "hex");
+
+export function decryptVidRockUrl(encoded: string): string | null {
+  try {
+    const buf = Buffer.from(encoded, "base64url");
+    if (buf.length < 28) return null;
+    const iv = buf.subarray(0, 12);
+    const tag = buf.subarray(buf.length - 16);
+    const data = buf.subarray(12, buf.length - 16);
+    const decipher = createDecipheriv("aes-256-gcm", VIDROCK_KEY, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+const VIDROCK_SERVER_ORDER = ["atlas", "lyra", "elara", "vega", "aether", "solara", "altair"] as const;
+const VIDROCK_INCOMPATIBLE_HOST_RE = /(?:^|\.)(?:planetaryodyssey\.xyz|cdn\.ngcloud\.app|tiktokcdn\.com)$/i;
+
+function isIncompatibleVidRockUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return VIDROCK_INCOMPATIBLE_HOST_RE.test(parsed.hostname);
+  } catch {
+    return true;
+  }
+}
+
+export async function resolveVidRockStream(
+  get: typeof fetch,
+  tmdbId: string,
+  isTv: boolean,
+  season?: string | null,
+  episode?: string | null,
+  timeoutMs: number = 4000,
+  originalLang?: string,
+  isBlockedHost?: (src: string, referer: string) => Promise<boolean>,
+): Promise<VidRockResolvedStream | null> {
+  const s = season || "1";
+  const e = episode || "1";
+  const referer = "https://vidrock.net/";
+  const apiUrl = isTv
+    ? `https://vidrock.net/api/tv/${encodeURIComponent(tmdbId)}/${encodeURIComponent(s)}/${encodeURIComponent(e)}`
+    : `https://vidrock.net/api/movie/${encodeURIComponent(tmdbId)}`;
+
+  try {
+    const res = await get(apiUrl, {
+      headers: { "user-agent": UA, referer },
+      signal: AbortSignal.timeout(Math.min(timeoutMs, 3500)),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as Record<
+      string,
+      { url?: string; language?: string; flag?: string; type?: string }
+    > | null;
+    if (!data || typeof data !== "object") return null;
+
+    const orig = normalizeLang(originalLang) || "en";
+    const matchesLanguage = (lang?: string): boolean => {
+      if (!lang || /original/i.test(lang)) return orig === "en" || !originalLang;
+      const norm = normalizeLang(lang);
+      return norm === orig;
+    };
+
+    const candidates = Object.entries(data)
+      .filter(([name, entry]) => Boolean(entry && typeof entry.url === "string" && entry.url) && !/^(?:nova|astra)$/i.test(name) && matchesLanguage(entry.language))
+      .sort(([a], [b]) => {
+        const ia = VIDROCK_SERVER_ORDER.indexOf(a.toLowerCase() as (typeof VIDROCK_SERVER_ORDER)[number]);
+        const ib = VIDROCK_SERVER_ORDER.indexOf(b.toLowerCase() as (typeof VIDROCK_SERVER_ORDER)[number]);
+        const ra = ia >= 0 ? ia : VIDROCK_SERVER_ORDER.length;
+        const rb = ib >= 0 ? ib : VIDROCK_SERVER_ORDER.length;
+        return ra - rb;
+      });
+
+    const verified: Array<{ name: string; url: string; referer: string }> = [];
+    for (const [name, entry] of candidates.slice(0, 4)) {
+      const decrypted = decryptVidRockUrl(entry.url!);
+      if (!decrypted || !isHttpUrl(decrypted) || isIncompatibleVidRockUrl(decrypted)) continue;
+      if (isBlockedHost && (await isBlockedHost(decrypted, referer))) continue;
+
+      try {
+        const checkRes = await get(decrypted, {
+          headers: { "user-agent": UA, referer, accept: "*/*" },
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 3000)),
+        });
+        if (!checkRes.ok) {
+          void checkRes.body?.cancel().catch(() => {});
+          continue;
+        }
+        const ct = (checkRes.headers.get("content-type") || "").toLowerCase();
+        const body = await checkRes.text();
+        let resolvedUrl: string | undefined;
+
+        if (ct.includes("application/json")) {
+          const parsed = JSON.parse(body) as Array<{ resolution?: number; url?: string }>;
+          if (Array.isArray(parsed)) {
+            const best = parsed
+              .filter((item) => typeof item?.url === "string" && isHttpUrl(item.url) && !isIncompatibleVidRockUrl(item.url))
+              .sort((a, b) => (b.resolution ?? 0) - (a.resolution ?? 0))[0];
+            if (best?.url && (!isBlockedHost || !(await isBlockedHost(best.url, referer)))) {
+              resolvedUrl = best.url;
+            }
+          }
+        } else if (body.includes("#EXTM3U") && !body.includes("tiktokcdn.com")) {
+          resolvedUrl = decrypted;
+        }
+
+        if (resolvedUrl && !verified.some((v) => v.url === resolvedUrl)) {
+          verified.push({ name, url: resolvedUrl, referer });
+          if (verified.length >= 2) break;
+        }
+      } catch {
+        // ignore failed VidRock candidate
+      }
+    }
+
+    if (verified.length === 0) return null;
+    return {
+      streamUrl: verified[0]!.url,
+      referer,
+      type: "hls",
+      alternates: verified.slice(1).map((v) => ({
+        label: `Server 2 (VidRock ${v.name})`.slice(0, 60),
+        url: v.url,
+        referer: v.referer,
+        type: "hls",
+      })),
     };
   } catch {
     return null;
@@ -540,6 +697,8 @@ export interface FilmpireAdapterOptions {
   extras?: ExtrasLookup;
   /** How long the film waits for the extras once its stream is known (see `EXTRAS_GRACE_MS`). Tests shorten it. */
   extrasGraceMs?: number;
+  /** Whether to probe candidate stream CDNs (e.g. Cloudflare-gated anime hosts) before returning them. Default: enabled when using live `fetch`. */
+  probeStreamHost?: boolean;
 }
 
 /** The title whose extras are wanted: its numbers, its name, and the episode when it is a series. */
@@ -923,8 +1082,51 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
   const get = options.fetch ?? providerFetch();
   const extras = options.extras ?? lookForExtras;
   const extrasGraceMs = options.extrasGraceMs ?? EXTRAS_GRACE_MS;
+  const shouldProbeStreamHost = options.probeStreamHost ?? (options.fetch === undefined);
   const resolverProbeCache = new Map<string, ProbeRecord>();
   const tmdbTitleCache = new Map<string, { data: TmdbTitle; isTv?: boolean }>();
+  const blockedStreamHosts = new Map<string, { expires: number; blocked: boolean }>();
+  const inFlightHostProbes = new Map<string, Promise<boolean>>();
+  const BLOCKED_HOST_TTL_MS = 5 * 60_000;
+  const OK_HOST_TTL_MS = 2 * 60_000;
+  const isBlockedHost = async (streamUrl: string, referer: string): Promise<boolean> => {
+    let hostname: string;
+    try {
+      hostname = new URL(streamUrl).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    const now = Date.now();
+    const cached = blockedStreamHosts.get(hostname);
+    if (cached && cached.expires > now) return cached.blocked;
+    const existingProbe = inFlightHostProbes.get(hostname);
+    if (existingProbe) return existingProbe;
+    const probe = (async () => {
+      try {
+        const isPlaylist = /\.m3u8(?:$|[?#])/i.test(streamUrl);
+        const res = await get(streamUrl, {
+          headers: { "user-agent": UA, referer, accept: "*/*", ...(isPlaylist ? {} : { range: "bytes=0-0" }) },
+          signal: AbortSignal.timeout(2000),
+        });
+        void res.body?.cancel().catch(() => {});
+        if (res.status === 403 || res.status === 503) {
+          remember(blockedStreamHosts, hostname, { expires: Date.now() + BLOCKED_HOST_TTL_MS, blocked: true }, 200);
+          return true;
+        }
+        if (res.ok || res.status === 206) {
+          remember(blockedStreamHosts, hostname, { expires: Date.now() + OK_HOST_TTL_MS, blocked: false }, 200);
+          return false;
+        }
+      } catch {
+        // Do not cache transient network timeouts or fetch errors
+      } finally {
+        inFlightHostProbes.delete(hostname);
+      }
+      return false;
+    })();
+    inFlightHostProbes.set(hostname, probe);
+    return probe;
+  };
   const fetchJson = <T = Record<string, unknown>>(url: string, headers: Record<string, string> = {}): Promise<T> => getJson<T>(get, url, headers);
   const fetchText = (url: string, headers: Record<string, string> = {}): Promise<string> => getText(get, url, headers);
   return {
@@ -1434,7 +1636,11 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
                         ? (targetSeason === 1 ? targetEpisode : absoluteEpisode)
                         : undefined;
                   if (directEp !== undefined) {
-                    const directResolved = await resolveZokoDirectMal(arm.malIds[0]!, directEp, { mode: hiMode, fetcher: get });
+                    const directResolved = await resolveZokoDirectMal(arm.malIds[0]!, directEp, {
+                      mode: hiMode,
+                      fetcher: get,
+                      ...(shouldProbeStreamHost ? { isBlockedHost } : {}),
+                    });
                     if (directResolved) {
                       const directResult = await buildHiAnimeResult(directResolved);
                       if (directResult) return directResult;
@@ -1577,7 +1783,11 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
               }
               if (!targetEp) return null;
 
-              const resolved = await resolveHiAnimeEpisodeStream(hiMatched.id, targetEp.num, { mode: hiMode, fetcher: get });
+              const resolved = await resolveHiAnimeEpisodeStream(hiMatched.id, targetEp.num, {
+                mode: hiMode,
+                fetcher: get,
+                ...(shouldProbeStreamHost ? { isBlockedHost } : {}),
+              });
               return await buildHiAnimeResult(resolved);
             } catch {
               return null;
@@ -1625,6 +1835,48 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
               url: proxiedUrl,
               type: "hls",
               directUrl: vx.streamUrl,
+            },
+            ...(subList ? { subtitles: subList } : {}),
+            ...(cappedAlternates.length > 0 ? { alternates: cappedAlternates } : {}),
+            ...(sInfo ? { series: sInfo } : {}),
+            page: url.href,
+          },
+        };
+      };
+
+      const buildVidRockResult = async (vr: VidRockResolvedStream): Promise<ResolveResult> => {
+        const imdbId = tmdbImdbId;
+        pendingExtras ??= askExtras(imdbId);
+        const [listed, roSubs, dub] = pendingExtras
+          ? await extrasByThen(pendingExtras, extrasGraceMs)
+          : [[], [], undefined];
+        const subList = finalSubtitles([...roSubs, ...listed]);
+
+        const sInfo = isTv ? seriesAt(Number(s || "1"), Number(e || "1")) : undefined;
+
+        const proxiedUrl = streamAddress(vr.streamUrl, vr.referer, process.env, false);
+        const alternates: AlternateSource[] = vr.alternates.map((alt) => ({
+          label: alt.label,
+          stream: {
+            url: streamAddress(alt.url, alt.referer, process.env, false),
+            type: alt.type,
+            directUrl: alt.url,
+          },
+          ...(subList ? { subtitles: subList } : {}),
+        }));
+
+        if (dub) alternates.unshift(dub);
+        const cappedAlternates = alternates.slice(0, MAX_ALTERNATES);
+
+        return {
+          status: "success",
+          resolver: "filmpire",
+          media: {
+            title: title.slice(0, 300),
+            stream: {
+              url: proxiedUrl,
+              type: vr.type,
+              directUrl: vr.streamUrl,
             },
             ...(subList ? { subtitles: subList } : {}),
             ...(cappedAlternates.length > 0 ? { alternates: cappedAlternates } : {}),
@@ -1683,14 +1935,16 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           }
         }
 
-        // For hotlink-sensitive bcdnxw streams or H.265/HEVC MP4s, also attach VixSrc (H.264 HLS) as a backup server
+        // For hotlink-sensitive bcdnxw streams or H.265/HEVC MP4s, also attach VixSrc or VidRock (H.264 HLS) as a backup server
         // so browsers without HEVC or relays blocked by bcdnxw can seamlessly switch servers.
         const allHevc = vl.qualities.length > 0 && vl.qualities.every((q) => /hevc|h265|h\.265/i.test(q.codec || ""));
         const needsVixBackup = /bcdnxw\.hakunaymatata\.com|\/h265\//i.test(primary.url) || allHevc;
         if (needsVixBackup) {
+          let backupAdded = false;
           try {
             const vx = await resolveVixSrcStream(get, id, isTv, reqS, reqE, 2500, originalLang);
             if (vx) {
+              backupAdded = true;
               alternates.push({
                 label: "Server 2 (VixSrc)",
                 stream: {
@@ -1703,6 +1957,24 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             }
           } catch {
             // ignore
+          }
+          if (!backupAdded) {
+            try {
+              const vr = await runVidRock(3000);
+              if (vr) {
+                alternates.push({
+                  label: "Server 2 (VidRock)",
+                  stream: {
+                    url: streamAddress(vr.streamUrl, vr.referer, process.env, false),
+                    type: vr.type,
+                    directUrl: vr.streamUrl,
+                  },
+                  ...(subList ? { subtitles: subList } : {}),
+                });
+              }
+            } catch {
+              // ignore
+            }
           }
         }
 
@@ -1754,18 +2026,28 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       };
 
       let vixPromise: Promise<VixSrcResolvedStream | null> | undefined;
-      const runVixSrc = (timeoutMs = 3000): Promise<VixSrcResolvedStream | null> => {
+      const runVixSrc = (timeoutMs = 5000): Promise<VixSrcResolvedStream | null> => {
         vixPromise ??= getPlayerSeasonEpisode()
           .then(([playerS, playerE]) => resolveVixSrcStream(get, id, isTv, playerS, playerE, timeoutMs, originalLang))
           .catch(() => null);
         return vixPromise;
       };
 
+      let vidrockPromise: Promise<VidRockResolvedStream | null> | undefined;
+      const runVidRock = (timeoutMs = 4000): Promise<VidRockResolvedStream | null> => {
+        vidrockPromise ??= getPlayerSeasonEpisode()
+          .then(([playerS, playerE]) =>
+            resolveVidRockStream(get, id, isTv, playerS, playerE, timeoutMs, originalLang, shouldProbeStreamHost ? isBlockedHost : undefined),
+          )
+          .catch(() => null);
+        return vidrockPromise;
+      };
+
       const fallbackStreams = async (): Promise<ResolveResult | null> => {
         const [playerS, playerE] = await getPlayerSeasonEpisode();
 
         if (isAnime) {
-          // Priority #1 for Anime: HiAnime / ZokoAnime (1080p master HLS, embedded subtitles, skip times)
+          // Priority #1 for Anime: HiAnime / ZokoAnime / MegaPlay (1080p master HLS, embedded subtitles, skip times)
           try {
             const hi = await fallbackAnime("hianime");
             if (hi && hi.status === "success") return hi;
@@ -1789,6 +2071,22 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             // ignore
           }
 
+          // Priority #4 for Anime: VixSrc fallback
+          try {
+            const vx = await runVixSrc(5000);
+            if (vx) return await buildVixSrcResult(vx);
+          } catch {
+            // ignore
+          }
+
+          // Priority #5 for Anime: VidRock fallback
+          try {
+            const vr = await runVidRock(4000);
+            if (vr) return await buildVidRockResult(vr);
+          } catch {
+            // ignore
+          }
+
           return null;
         }
 
@@ -1802,8 +2100,16 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
 
         // Priority #2 for Western Movies & Series: VixSrc (already in parallel when Screenfetch4 was attempted)
         try {
-          const vx = await runVixSrc(3000);
+          const vx = await runVixSrc(5000);
           if (vx) return await buildVixSrcResult(vx);
+        } catch {
+          // ignore
+        }
+
+        // Priority #3 for Western Movies & Series: VidRock (direct AES-GCM HLS)
+        try {
+          const vr = await runVidRock(4000);
+          if (vr) return await buildVidRockResult(vr);
         } catch {
           // ignore
         }
@@ -1828,7 +2134,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       };
 
       // Special-case titles and fast-path resolution:
-      // For anime: resolve immediately via HiAnime -> VidLink -> AnimeHeaven before slow Screenfetch4 retries.
+      // For anime: resolve immediately via HiAnime -> VidLink -> AnimeHeaven -> VixSrc before slow Screenfetch4 retries.
       // For Kino Western titles/cartoons: try fast VidLink first; if it misses, race VixSrc in parallel with Screenfetch4
       // so Screenfetch4 (100% coverage, 1080p original audio) wins as primary while VixSrc attaches as Server 2 (or rescues failures).
       if (isAnime) {
@@ -1840,7 +2146,8 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           const [playerS, playerE] = await getPlayerSeasonEpisode();
           return await buildVidLinkResult(vl, playerS, playerE);
         }
-        runVixSrc(3000);
+        runVixSrc(5000);
+        runVidRock(4000);
       }
 
       // 3. Request embed player from screenfetch4 / vidsrc
@@ -2279,6 +2586,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         }
       }
 
+      let vixAttached = false;
       if (vixPromise && alternates.length < MAX_ALTERNATES) {
         try {
           const vx = await Promise.race([
@@ -2286,6 +2594,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             new Promise<null>((r) => setTimeout(() => r(null), 250)),
           ]);
           if (vx) {
+            vixAttached = true;
             alternates.push({
               label: `Server ${alternates.length + 2} (VixSrc)`.slice(0, 60),
               stream: {
@@ -2294,6 +2603,28 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
                 directUrl: vx.streamUrl,
               },
               ...(subtitles.length > 0 ? { subtitles } : vx.subtitles.length > 0 ? { subtitles: vx.subtitles } : {}),
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!vixAttached && vidrockPromise && alternates.length < MAX_ALTERNATES) {
+        try {
+          const vr = await Promise.race([
+            vidrockPromise,
+            new Promise<null>((r) => setTimeout(() => r(null), 250)),
+          ]);
+          if (vr) {
+            alternates.push({
+              label: `Server ${alternates.length + 2} (VidRock)`.slice(0, 60),
+              stream: {
+                url: streamAddress(vr.streamUrl, vr.referer, process.env, false),
+                type: vr.type,
+                directUrl: vr.streamUrl,
+              },
+              ...(subtitles.length > 0 ? { subtitles } : {}),
             });
           }
         } catch {
