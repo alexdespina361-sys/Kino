@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   deobfuscateZokoBlob,
+  extractMegaPlayStream,
   extractZokoStream,
   getHiAnimeAiredTime,
   getHiAnimeEpisodes,
@@ -374,5 +375,160 @@ describe("hianime library", () => {
     const fallbackDub = await resolveZokoDirectMal(40028, 16, { mode: "sub", fetcher: fakeFetch });
     expect(fallbackDub?.type).toBe("dub");
     expect(fallbackDub?.stream.src).toBe("https://hls.test/aot/dub16.m3u8");
+
+    const blockedAll = await resolveZokoDirectMal(40028, 15, {
+      mode: "sub",
+      fetcher: fakeFetch,
+      isBlockedHost: async (src) => src.includes("hls.test"),
+    });
+    expect(blockedAll).toBeNull();
+  });
+
+  it("extractMegaPlayStream resolves encrypted sources and subtitles, and falls back from blocked ZokoAnime hosts", async () => {
+    const zokoSub = "https://zokoanime.video/stream/mal/40748/1/sub";
+    const megaSub = "https://megaplay.buzz/stream/s-2/162345/sub?s=tcdn";
+    const megaDub = "https://megaplay.buzz/stream/s-2/162345/dub?s=tcdn";
+
+    const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/theme/episode/list/40748")) {
+        return {
+          ok: true,
+          json: async () => ({ html: '<a class="ep-item" data-id="162345" data-number="1" title="Ep 1"></a>' }),
+        };
+      }
+      if (u.includes("/api/theme/episode/servers?episodeId=162345")) {
+        return {
+          ok: true,
+          json: async () => ({
+            html: `
+              <div class="server-item" data-type="sub" data-server-name="ZokoAnime" data-hash="${Buffer.from(zokoSub).toString("base64")}"></div>
+              <div class="server-item" data-type="sub" data-server-name="HD-1" data-hash="${Buffer.from(megaSub).toString("base64")}"></div>
+              <div class="server-item" data-type="dub" data-server-name="HD-1" data-hash="${Buffer.from(megaDub).toString("base64")}"></div>
+            `,
+          }),
+        };
+      }
+      if (u === zokoSub) {
+        const blob = makeZokoBlob({ src: "https://hls.dramahot.top/p/master.m3u8", subtitles: [] });
+        return { ok: true, text: async () => `window.__P="${blob}"` };
+      }
+      if (u === megaSub) {
+        return { ok: true, text: async () => '<div id="megaplay-player" data-id="171993"></div>' };
+      }
+      if (u === megaDub) {
+        return { ok: true, text: async () => '<div id="megaplay-player" data-id="171994"></div>' };
+      }
+      if (u === "https://megaplay.buzz/stream/getSources?id=171993") {
+        return {
+          ok: true,
+          json: async () => ({
+            enc: "ENC_SUB_BLOB",
+            tracks: [
+              { file: "https://subs.test/en.vtt", label: "English", kind: "captions", default: true },
+              { file: "https://thumbs.test/thumbs.vtt", kind: "thumbnails" },
+            ],
+            intro: { start: 90, end: 180 },
+            outro: { start: 1300, end: 1390 },
+          }),
+        };
+      }
+      if (u === "https://megaplay.buzz/stream/getSources?id=171994") {
+        return {
+          ok: true,
+          json: async () => ({
+            sources: [{ file: "https://fetch1.nexabloom.top/dub/master.m3u8", type: "hls" }],
+            tracks: [],
+          }),
+        };
+      }
+      if (u === "https://enc-dec.app/api/dec-megaplay" && init?.method === "POST") {
+        return {
+          ok: true,
+          json: async () => ({ status: 200, result: { file: "https://fetch1.nexabloom.top/sub/master.m3u8" } }),
+        };
+      }
+      return { ok: false, status: 404 };
+    }) as unknown as typeof fetch;
+
+    const extracted = await extractMegaPlayStream(megaSub, fakeFetch);
+    expect(extracted).toEqual({
+      src: "https://fetch1.nexabloom.top/sub/master.m3u8",
+      subtitles: [{ lang: "English", label: "English", src: "https://subs.test/en.vtt", default: true }],
+      skip: { intro: { start: 90, end: 180 }, outro: { start: 1300, end: 1390 } },
+    });
+
+    const seenBlockedReferers: string[] = [];
+    const resolved = await resolveHiAnimeEpisodeStream("40748", 1, {
+      mode: "sub",
+      fetcher: fakeFetch,
+      isBlockedHost: async (src, referer) => {
+        if (src.includes("nexabloom.top")) seenBlockedReferers.push(referer);
+        return src.includes("dramahot.top");
+      },
+    });
+    expect(resolved?.type).toBe("sub");
+    expect(resolved?.embedUrl).toBe("https://megaplay.buzz/");
+    expect(seenBlockedReferers).toEqual(["https://megaplay.buzz/", "https://megaplay.buzz/"]);
+    expect(resolved?.stream.src).toBe("https://fetch1.nexabloom.top/sub/master.m3u8");
+    expect(resolved?.altDubStream?.stream.src).toBe("https://fetch1.nexabloom.top/dub/master.m3u8");
+  });
+
+  it("falls back to ZokoAnime edge mirrors when primary host is blocked and promotes dub when sub fails", async () => {
+    const zokoSub = "https://zokoanime.video/stream/mal/40748/1/sub";
+    const zokoDub = "https://zokoanime.video/stream/mal/40748/1/dub";
+
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("/api/theme/episode/list/237")) {
+        return {
+          ok: true,
+          json: async () => ({ html: '<a class="ep-item" data-id="4365" data-number="1" title="Ep 1"></a>' }),
+        };
+      }
+      if (u.includes("/api/theme/episode/servers?episodeId=4365")) {
+        return {
+          ok: true,
+          json: async () => ({
+            html: `
+              <div class="server-item" data-type="sub" data-server-name="ZokoAnime" data-hash="${Buffer.from(zokoSub).toString("base64")}"></div>
+              <div class="server-item" data-type="dub" data-server-name="ZokoAnime" data-hash="${Buffer.from(zokoDub).toString("base64")}"></div>
+            `,
+          }),
+        };
+      }
+      if (u === zokoSub) {
+        const blob = makeZokoBlob({
+          src: "https://hls.dramahot.top/p/master.m3u8?v=1",
+          edges: { hosts: [{ key: "1", base: "https://hls1.drama1.cfd" }] },
+          subtitles: [],
+        });
+        return { ok: true, text: async () => `window.__P="${blob}"` };
+      }
+      if (u === zokoDub) {
+        const blob = makeZokoBlob({
+          src: "https://hls.dramahot.top/p/dub.m3u8?v=2",
+          edges: { hosts: [{ key: "1", base: "https://hls1.drama1.cfd" }] },
+          subtitles: [],
+        });
+        return { ok: true, text: async () => `window.__P="${blob}"` };
+      }
+      return { ok: false, status: 404 };
+    }) as unknown as typeof fetch;
+
+    const blockPrimaryOnly = async (src: string) => src.includes("hls.dramahot.top");
+    const directMirror = await resolveZokoDirectMal(40748, 1, { mode: "sub", fetcher: fakeFetch, isBlockedHost: blockPrimaryOnly });
+    expect(directMirror?.stream.src).toBe("https://hls1.drama1.cfd/p/master.m3u8?v=1");
+
+    const epMirror = await resolveHiAnimeEpisodeStream("237", 1, { mode: "sub", fetcher: fakeFetch, isBlockedHost: blockPrimaryOnly });
+    expect(epMirror?.stream.src).toBe("https://hls1.drama1.cfd/p/master.m3u8?v=1");
+
+    const blockSubPromoteDub = await resolveHiAnimeEpisodeStream("237", 1, {
+      mode: "sub",
+      fetcher: fakeFetch,
+      isBlockedHost: async (src) => src.includes("dramahot.top") || src.includes("master.m3u8"),
+    });
+    expect(blockSubPromoteDub?.type).toBe("dub");
+    expect(blockSubPromoteDub?.stream.src).toBe("https://hls1.drama1.cfd/p/dub.m3u8?v=2");
   });
 });

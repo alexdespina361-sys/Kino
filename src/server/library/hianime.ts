@@ -38,6 +38,7 @@ export interface HiAnimeSubtitleTrack {
 
 export interface HiAnimeStreamResult {
   src: string;
+  alternateSrcs?: string[];
   subtitles: HiAnimeSubtitleTrack[];
   skip?: {
     intro?: { start: number; end: number };
@@ -304,12 +305,44 @@ export async function extractZokoStream(
     const jsonStr = deobfuscateZokoBlob(blobMatch[1]);
     const parsed = JSON.parse(jsonStr) as {
       src?: string;
+      backup_src?: string;
+      edges?: {
+        hosts?: Array<{ base?: string }>;
+        known?: string[];
+      };
       subtitles?: Array<{ lang?: string; label?: string; src?: string; default?: boolean }>;
       skip?: { intro?: { start: number; end: number }; outro?: { start: number; end: number } };
     };
 
     if (!parsed.src || !parsed.src.startsWith("http")) {
       return null;
+    }
+
+    const alternateSrcs: string[] = [];
+    const seenSrcs = new Set<string>([parsed.src]);
+    const srcUrl = new URL(parsed.src);
+    const edgeBases = [
+      ...(parsed.edges?.hosts?.map((h) => h?.base) ?? []),
+      ...(parsed.edges?.known ?? []),
+    ];
+    for (const rawBase of edgeBases) {
+      if (typeof rawBase !== "string" || !rawBase.startsWith("http")) continue;
+      try {
+        const baseUrl = new URL(rawBase);
+        if (baseUrl.origin !== srcUrl.origin) {
+          const alt = `${baseUrl.origin}${srcUrl.pathname}${srcUrl.search}`;
+          if (!seenSrcs.has(alt)) {
+            seenSrcs.add(alt);
+            alternateSrcs.push(alt);
+          }
+        }
+      } catch {
+        // ignore invalid edge base URL
+      }
+    }
+    if (typeof parsed.backup_src === "string" && parsed.backup_src.startsWith("http") && !seenSrcs.has(parsed.backup_src)) {
+      seenSrcs.add(parsed.backup_src);
+      alternateSrcs.push(parsed.backup_src);
     }
 
     const subtitles: HiAnimeSubtitleTrack[] = (parsed.subtitles || [])
@@ -323,12 +356,27 @@ export async function extractZokoStream(
 
     return {
       src: parsed.src,
+      ...(alternateSrcs.length > 0 ? { alternateSrcs } : {}),
       subtitles,
       skip: parsed.skip,
     };
   } catch {
     return null;
   }
+}
+
+async function pickAllowedStream(
+  extracted: HiAnimeStreamResult,
+  referer: string,
+  isBlockedHost?: (src: string, referer: string) => Promise<boolean>,
+): Promise<HiAnimeStreamResult | null> {
+  if (!isBlockedHost) return extracted;
+  for (const candidate of [extracted.src, ...(extracted.alternateSrcs ?? [])]) {
+    if (!(await isBlockedHost(candidate, referer))) {
+      return candidate === extracted.src ? extracted : { ...extracted, src: candidate };
+    }
+  }
+  return null;
 }
 
 export interface ResolvedHiAnimeStream {
@@ -339,13 +387,106 @@ export interface ResolvedHiAnimeStream {
   altDubStream?: { stream: HiAnimeStreamResult; embedUrl: string };
 }
 
+export interface HiAnimeResolveOptions {
+  mode?: "sub" | "dub";
+  fetcher?: typeof fetch;
+  isBlockedHost?: ((src: string, referer: string) => Promise<boolean>) | undefined;
+}
+
+export async function extractMegaPlayStream(
+  embedUrl: string,
+  fetcher: typeof fetch = providerFetch(),
+): Promise<HiAnimeStreamResult | null> {
+  try {
+    const pageRes = await fetcher(embedUrl, {
+      headers: {
+        "user-agent": UA,
+        referer: `${HIANIME_BASE}/`,
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!pageRes.ok) return null;
+    const html = await pageRes.text();
+    const idMatch = html.match(/data-id="(\d+)"/i);
+    if (!idMatch?.[1]) return null;
+
+    const origin = new URL(embedUrl).origin;
+    const srcRes = await fetcher(`${origin}/stream/getSources?id=${encodeURIComponent(idMatch[1])}`, {
+      headers: {
+        "user-agent": UA,
+        referer: embedUrl,
+        "x-requested-with": "XMLHttpRequest",
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!srcRes.ok) return null;
+
+    const data = (await srcRes.json().catch(() => null)) as {
+      enc?: string;
+      sources?: Array<{ file?: string; type?: string }>;
+      tracks?: Array<{ file?: string; label?: string; kind?: string; default?: boolean }>;
+      intro?: { start: number; end: number };
+      outro?: { start: number; end: number };
+    } | null;
+    if (!data) return null;
+
+    let src = data.sources?.find((s) => typeof s.file === "string" && s.file.startsWith("http"))?.file;
+    if (!src && typeof data.enc === "string" && data.enc) {
+      const decRes = await fetcher("https://enc-dec.app/api/dec-megaplay", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: data.enc, agent: UA }),
+        signal: AbortSignal.timeout(7000),
+      });
+      if (decRes.ok) {
+        const decData = (await decRes.json().catch(() => null)) as { result?: { file?: string } } | null;
+        src = decData?.result?.file;
+      }
+    }
+    if (!src || !src.startsWith("http")) return null;
+
+    const subtitles: HiAnimeSubtitleTrack[] = (data.tracks || [])
+      .filter((t): t is { file: string; label?: string; kind?: string; default?: boolean } =>
+        Boolean(
+          t.file &&
+            t.file.startsWith("http") &&
+            t.kind !== "thumbnails" &&
+            (t.kind === "captions" || t.kind === "subtitles" || (!t.kind && /\.(?:vtt|srt)(?:$|[?#])/i.test(t.file))),
+        ),
+      )
+      .map((t) => ({
+        lang: t.label || "en",
+        label: t.label || "English",
+        src: t.file,
+        default: Boolean(t.default),
+      }));
+
+    const skip =
+      data.intro || data.outro
+        ? {
+            ...(data.intro ? { intro: data.intro } : {}),
+            ...(data.outro ? { outro: data.outro } : {}),
+          }
+        : undefined;
+
+    return {
+      src,
+      subtitles,
+      ...(skip ? { skip } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveHiAnimeEpisodeStream(
   animeId: string,
   episodeNum: number,
-  options: { mode?: "sub" | "dub"; fetcher?: typeof fetch } = {},
+  options: HiAnimeResolveOptions = {},
 ): Promise<ResolvedHiAnimeStream | null> {
   const fetcher = options.fetcher ?? providerFetch();
   const mode = options.mode ?? "sub";
+  const isBlockedHost = options.isBlockedHost;
 
   const episodes = await getHiAnimeEpisodes(animeId, fetcher);
   const targetEp = episodes.find((ep) => ep.num === episodeNum);
@@ -367,93 +508,133 @@ export async function resolveHiAnimeEpisodeStream(
     }
   };
 
-  const zokoServers = servers.filter(isZokoServer);
-  if (zokoServers.length === 0) {
-    return null;
-  }
-
-  const rankedPrimary = [
-    ...zokoServers.filter((s) => s.type === mode),
-    ...zokoServers.filter((s) => s.type !== mode),
-  ];
-
-  let primaryServer: HiAnimeServerInfo | undefined;
-  let primaryResult: HiAnimeStreamResult | null = null;
-  let alternate: { stream: HiAnimeStreamResult; embedUrl: string; type: "sub" | "dub" } | undefined;
-  const triedUrls = new Set<string>();
-
-  // Fast-path: fetch primary and alternate (sub & dub) concurrently in parallel
-  const primaryCandidate = rankedPrimary[0];
-  const otherCandidate = zokoServers.find((s) => s.type !== mode && s.embedUrl !== primaryCandidate?.embedUrl);
-
-  if (primaryCandidate) {
-    triedUrls.add(primaryCandidate.embedUrl);
-    if (otherCandidate) triedUrls.add(otherCandidate.embedUrl);
-
-    const [primRes, altRes] = await Promise.all([
-      extractZokoStream(primaryCandidate.embedUrl, fetcher).catch(() => null),
-      otherCandidate ? extractZokoStream(otherCandidate.embedUrl, fetcher).catch(() => null) : Promise.resolve(null),
-    ]);
-
-    if (primRes) {
-      primaryServer = primaryCandidate;
-      primaryResult = primRes;
+  const isMegaPlayServer = (s: HiAnimeServerInfo): boolean => {
+    if (s.serverName.toLowerCase().includes("megaplay")) return true;
+    try {
+      return /(^|\.)megaplay\./i.test(new URL(s.embedUrl).hostname);
+    } catch {
+      return false;
     }
-    if (altRes && otherCandidate) {
-      alternate = { stream: altRes, embedUrl: otherCandidate.embedUrl, type: otherCandidate.type };
-    }
-  }
+  };
 
-  // Fallback loop if parallel probe did not succeed
-  if (!primaryServer || !primaryResult) {
-    for (const candidate of rankedPrimary) {
-      if (triedUrls.has(candidate.embedUrl)) continue;
-      triedUrls.add(candidate.embedUrl);
+  const refererForServer = (s: HiAnimeServerInfo): string => {
+    if (isMegaPlayServer(s)) {
       try {
-        const extracted = await extractZokoStream(candidate.embedUrl, fetcher);
+        return `${new URL(s.embedUrl).origin}/`;
+      } catch {
+        return s.embedUrl;
+      }
+    }
+    return s.embedUrl;
+  };
+
+  const tryExtract = async (
+    server: HiAnimeServerInfo,
+    extractFn: (url: string, f: typeof fetch) => Promise<HiAnimeStreamResult | null>,
+  ): Promise<HiAnimeStreamResult | null> => {
+    try {
+      const extracted = await extractFn(server.embedUrl, fetcher);
+      if (!extracted) return null;
+      return await pickAllowedStream(extracted, refererForServer(server), isBlockedHost);
+    } catch {
+      return null;
+    }
+  };
+
+  const zokoServers = servers.filter(isZokoServer);
+  const megaPlayServers = servers.filter(isMegaPlayServer);
+  const extractServerList = async (
+    serverList: HiAnimeServerInfo[],
+    extractFn: (url: string, f: typeof fetch) => Promise<HiAnimeStreamResult | null>,
+  ): Promise<ResolvedHiAnimeStream | null> => {
+    if (serverList.length === 0) return null;
+    const rankedPrimary = [
+      ...serverList.filter((s) => s.type === mode),
+      ...serverList.filter((s) => s.type !== mode),
+    ];
+
+    let primaryServer: HiAnimeServerInfo | undefined;
+    let primaryResult: HiAnimeStreamResult | null = null;
+    let alternate: { stream: HiAnimeStreamResult; embedUrl: string; type: "sub" | "dub" } | undefined;
+    const triedUrls = new Set<string>();
+
+    const primaryCandidate = rankedPrimary[0];
+    const otherCandidate = serverList.find((s) => s.type !== mode && s.embedUrl !== primaryCandidate?.embedUrl);
+
+    if (primaryCandidate) {
+      triedUrls.add(primaryCandidate.embedUrl);
+      if (otherCandidate) triedUrls.add(otherCandidate.embedUrl);
+
+      const [primRes, altRes] = await Promise.all([
+        tryExtract(primaryCandidate, extractFn),
+        otherCandidate ? tryExtract(otherCandidate, extractFn) : Promise.resolve(null),
+      ]);
+
+      if (primRes) {
+        primaryServer = primaryCandidate;
+        primaryResult = primRes;
+      }
+      if (altRes && otherCandidate) {
+        alternate = { stream: altRes, embedUrl: refererForServer(otherCandidate), type: otherCandidate.type };
+      }
+    }
+
+    if (!primaryServer || !primaryResult) {
+      for (const candidate of rankedPrimary) {
+        if (triedUrls.has(candidate.embedUrl)) continue;
+        triedUrls.add(candidate.embedUrl);
+        const extracted = await tryExtract(candidate, extractFn);
         if (extracted) {
           primaryServer = candidate;
           primaryResult = extracted;
           break;
         }
-      } catch {
       }
     }
-  }
 
-  if (!primaryServer || !primaryResult) {
-    return null;
-  }
+    if (!primaryServer || !primaryResult) {
+      if (alternate) {
+        return {
+          stream: alternate.stream,
+          embedUrl: alternate.embedUrl,
+          type: alternate.type,
+        };
+      }
+      return null;
+    }
 
-  const otherMode = primaryServer.type === "dub" ? "sub" : "dub";
-  if (!alternate) {
-    const rankedOther = zokoServers.filter((s) => s.type === otherMode);
-    for (const otherServer of rankedOther) {
-      if (triedUrls.has(otherServer.embedUrl)) continue;
-      triedUrls.add(otherServer.embedUrl);
-      try {
-        const otherRes = await extractZokoStream(otherServer.embedUrl, fetcher);
+    const otherMode = primaryServer.type === "dub" ? "sub" : "dub";
+    if (!alternate) {
+      const rankedOther = serverList.filter((s) => s.type === otherMode);
+      for (const otherServer of rankedOther) {
+        if (triedUrls.has(otherServer.embedUrl)) continue;
+        triedUrls.add(otherServer.embedUrl);
+        const otherRes = await tryExtract(otherServer, extractFn);
         if (otherRes) {
-          alternate = { stream: otherRes, embedUrl: otherServer.embedUrl, type: otherMode };
+          alternate = { stream: otherRes, embedUrl: refererForServer(otherServer), type: otherMode };
           break;
         }
-      } catch {
       }
     }
-  }
 
-  const altDubStream =
-    primaryServer.type === "sub" && alternate?.type === "dub"
-      ? { stream: alternate.stream, embedUrl: alternate.embedUrl }
-      : undefined;
+    const altDubStream =
+      primaryServer.type === "sub" && alternate?.type === "dub"
+        ? { stream: alternate.stream, embedUrl: alternate.embedUrl }
+        : undefined;
 
-  return {
-    stream: primaryResult,
-    embedUrl: primaryServer.embedUrl,
-    type: primaryServer.type,
-    alternate,
-    altDubStream,
+    return {
+      stream: primaryResult,
+      embedUrl: refererForServer(primaryServer),
+      type: primaryServer.type,
+      alternate,
+      altDubStream,
+    };
   };
+
+  return (
+    (await extractServerList(zokoServers, extractZokoStream)) ??
+    (await extractServerList(megaPlayServers, extractMegaPlayStream))
+  );
 }
 
 export async function lookupArmMalIds(
@@ -533,10 +714,11 @@ export async function lookupArmMalIds(
 export async function resolveZokoDirectMal(
   malId: number,
   episodeNum: number,
-  options: { mode?: "sub" | "dub"; fetcher?: typeof fetch } = {},
+  options: HiAnimeResolveOptions = {},
 ): Promise<ResolvedHiAnimeStream | null> {
   const fetcher = options.fetcher ?? providerFetch();
   const mode = options.mode ?? "sub";
+  const isBlockedHost = options.isBlockedHost;
   const subUrl = `https://zokoanime.video/stream/mal/${malId}/${episodeNum}/sub`;
   const dubUrl = `https://zokoanime.video/stream/mal/${malId}/${episodeNum}/dub`;
   const primaryType: "sub" | "dub" = mode;
@@ -544,9 +726,15 @@ export async function resolveZokoDirectMal(
   const primaryUrl = primaryType === "dub" ? dubUrl : subUrl;
   const altUrl = altType === "dub" ? dubUrl : subUrl;
 
+  const extractIfAllowed = async (embedUrl: string): Promise<HiAnimeStreamResult | null> => {
+    const extracted = await extractZokoStream(embedUrl, fetcher).catch(() => null);
+    if (!extracted) return null;
+    return await pickAllowedStream(extracted, embedUrl, isBlockedHost);
+  };
+
   const [primaryRes, altRes] = await Promise.all([
-    extractZokoStream(primaryUrl, fetcher).catch(() => null),
-    extractZokoStream(altUrl, fetcher).catch(() => null),
+    extractIfAllowed(primaryUrl),
+    extractIfAllowed(altUrl),
   ]);
 
   if (primaryRes) {

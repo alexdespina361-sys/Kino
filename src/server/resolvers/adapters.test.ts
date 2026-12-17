@@ -1,8 +1,17 @@
+import { createCipheriv } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAnimeHeavenAdapter } from "./adapters/animeheaven";
 import { createHiAnimeAdapter } from "./adapters/hianime";
-import { absoluteEpisodeOf, createFilmpireAdapter, nextEpisodeOf, resolveVidLinkStream, resolveVixSrcStream } from "./adapters/filmpire";
+import {
+  absoluteEpisodeOf,
+  createFilmpireAdapter,
+  decryptVidRockUrl,
+  nextEpisodeOf,
+  resolveVidLinkStream,
+  resolveVidRockStream,
+  resolveVixSrcStream,
+} from "./adapters/filmpire";
 import { createSitefilmeAdapter } from "./adapters/sitefilme";
 import { rememberPlayerSeasons } from "../library/filmpire";
 
@@ -1596,6 +1605,17 @@ describe("VidLink and VixSrc playback hardening", () => {
             stream: { playlist: "https://www.fzmovies.cms/bad.html/season-0/episode-0-r480P" },
           });
         }
+        if (seenHeaders.length === 2) {
+          return Response.json({
+            sourceId: "mwVault",
+            linkType: 2,
+            stream: {
+              qualities: {
+                "720": { url: "https://www.fzmovies.net/movie-Fight%20Club--hmp4.htm-h265", type: "mp4", codecName: "hevc" },
+              },
+            },
+          });
+        }
         return Response.json({
           linkType: 2,
           stream: {
@@ -1619,6 +1639,8 @@ describe("VidLink and VixSrc playback hardening", () => {
 
     const deadRes = await resolveVidLinkStream(fakeFetch, "999", false);
     expect(deadRes).toBeNull();
+    const deadFzmNet = await resolveVidLinkStream(fakeFetch, "550", false);
+    expect(deadFzmNet).toBeNull();
     expect((seenHeaders[0] as Record<string, string>)["X-Playback-Environment"]).toBe("standard");
 
     const okRes = await resolveVidLinkStream(fakeFetch, "550", false);
@@ -1628,8 +1650,9 @@ describe("VidLink and VixSrc playback hardening", () => {
     expect(okRes?.captions.map((c) => c.label)).toEqual(["English", "English · Auto"]);
   });
 
-  it("rejects VixSrc 403/Italian-only playlists and unwraps .m3u8 subtitle wrappers to real .vtt URLs", async () => {
-    const fakeFetch = (async (url: string | URL) => {
+  it("sends Origin header to VixSrc, drops 403/404/503 blocks, keeps 502 stream fallback, rejects Italian-only playlists, and unwraps .m3u8 subtitles", async () => {
+    const playlistHeaders: Array<HeadersInit | undefined> = [];
+    const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
       const u = String(url);
       if (u.includes("vixsrc.to/api/movie/403")) {
         return { ok: true, status: 200, json: async () => ({ src: "https://vixsrc.to/embed/movie/403" }) };
@@ -1642,7 +1665,22 @@ describe("VidLink and VixSrc playback hardening", () => {
         };
       }
       if (u.includes("vixsrc.to/playlist/403")) {
+        playlistHeaders.push(init?.headers);
         return { ok: false, status: 403, text: async () => "Forbidden" };
+      }
+
+      if (u.includes("vixsrc.to/api/movie/502")) {
+        return { ok: true, status: 200, json: async () => ({ src: "https://vixsrc.to/embed/movie/502" }) };
+      }
+      if (u.includes("vixsrc.to/embed/movie/502")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<script>window.masterPlaylist = { url: "https://vixsrc.to/playlist/502", token: "t", expires: "9" };</script>`,
+        };
+      }
+      if (u.includes("vixsrc.to/playlist/502")) {
+        return { ok: false, status: 502, text: async () => "Bad Gateway" };
       }
 
       if (u.includes("vixsrc.to/api/movie/496243")) {
@@ -1691,11 +1729,207 @@ describe("VidLink and VixSrc playback hardening", () => {
     }) as unknown as typeof fetch;
 
     expect(await resolveVixSrcStream(fakeFetch, "403", false)).toBeNull();
+    expect((playlistHeaders[0] as Record<string, string>).Origin).toBe("https://vixsrc.to");
+    const vix502 = await resolveVixSrcStream(fakeFetch, "502", false);
+    expect(vix502?.streamUrl).toBe("https://vixsrc.to/playlist/502?token=t&expires=9");
+    expect(vix502?.subtitles).toEqual([]);
     expect(await resolveVixSrcStream(fakeFetch, "496243", false, null, null, 3000, "ko")).toBeNull();
 
     const ok = await resolveVixSrcStream(fakeFetch, "27205", false, null, null, 3000, "en");
     expect(ok?.streamUrl).toBe("https://vixsrc.to/playlist/27205?token=tk&expires=99");
     expect(ok?.subtitles[0]?.url).toContain(encodeURIComponent("https://cdn.vix.test/subs/inception-en.vtt"));
+  });
+
+  it("skips a 403-blocked anime CDN host when probeStreamHost is enabled and caches the block", async () => {
+    const keyBuf = Buffer.from("otaku-embed-v1", "utf8");
+    const makeBlob = (obj: object) => {
+      const buf = Buffer.from(JSON.stringify(obj), "utf8");
+      const out = Buffer.alloc(buf.length);
+      for (let i = 0; i < buf.length; i++) out[i] = buf[i]! ^ keyBuf[i % keyBuf.length]!;
+      return out.toString("base64");
+    };
+    let hostProbes = 0;
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("api.themoviedb.org/3/tv/95479?")) {
+        return Response.json({
+          name: "Jujutsu Kaisen",
+          original_language: "ja",
+          genres: [{ id: 16 }],
+          seasons: [{ season_number: 1, episode_count: 24 }],
+          external_ids: { imdb_id: "tt12343534" },
+        });
+      }
+      if (u.includes("arm.haglund.dev")) {
+        return Response.json([{ myanimelist: 40748, media: "TV", "themoviedb-season": 1 }]);
+      }
+      if (u.startsWith("https://zokoanime.video/stream/mal/40748/")) {
+        const blob = makeBlob({ src: "https://hls.blocked.test/jjk/master.m3u8", subtitles: [] });
+        return new Response(`window.__P="${blob}"`, { status: 200 });
+      }
+      if (u.includes("hls.blocked.test")) {
+        hostProbes += 1;
+        return new Response("Blocked", { status: 403 });
+      }
+      if (u.includes("hianime.at/search")) {
+        return new Response('<div class="film_list-wrap"><h3 class="film-name"><a href="/jjk-237" title="Jujutsu Kaisen"></a></h3></div>', { status: 200 });
+      }
+      if (u.includes("/api/theme/episode/list/237")) {
+        return Response.json({ html: '<a class="ep-item" data-id="9001" data-number="1" title="Ep 1"></a>' });
+      }
+      if (u.includes("/api/theme/episode/servers?episodeId=9001")) {
+        const blobHash = Buffer.from("https://zokoanime.video/stream/mal/40748/1/sub").toString("base64");
+        return Response.json({ html: `<div class="server-item" data-type="sub" data-server-name="ZokoAnime" data-hash="${blobHash}"></div>` });
+      }
+      if (u.startsWith("https://vidlink.pro/api/b/tv/") && u.includes("/1/1")) {
+        return Response.json({
+          stream: {
+            qualities: { "720": { url: "https://bcdn.hakunaymatata.com/jjk-s1e1.mp4", type: "mp4", codecName: "h264" } },
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const adapter = createFilmpireAdapter({
+      fetch: fakeFetch,
+      extras: () => ({ listed: Promise.resolve([]), romanian: Promise.resolve([]), dub: Promise.resolve(undefined) }),
+      extrasGraceMs: 10,
+      probeStreamHost: true,
+    });
+
+    const result = await adapter.resolve(new URL("https://filmpire.sc/watch/95479?s=1&e=1"));
+    expect(result.status).toBe("success");
+    if (result.status === "success") {
+      expect(result.media.stream.directUrl).toBe("https://bcdn.hakunaymatata.com/jjk-s1e1.mp4");
+    }
+    expect(hostProbes).toBe(1);
+  });
+
+  it("decrypts VidRock AES-GCM URLs, filters incompatible/wrong-language servers, rescues blocked movies, and attaches VidRock backup on H.265 VidLink streams", async () => {
+    const vidrockKey = Buffer.from("7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f", "hex");
+    const encryptVidRock = (plainUrl: string) => {
+      const iv = Buffer.alloc(12, 7);
+      const cipher = createCipheriv("aes-256-gcm", vidrockKey, iv);
+      const enc = Buffer.concat([cipher.update(plainUrl, "utf8"), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return Buffer.concat([iv, enc, tag]).toString("base64url");
+    };
+
+    const atlasUrl = "https://cdn2.ngcloud.app/movie/atlas.m3u8";
+    const lyraUrl = "https://img1.hscow.com/hls_mps/matrix/720/index.m3u8";
+    const novaUrl = "https://planetaryodyssey.xyz/movie/nova.m3u8";
+    const astraUrl = "https://cdn.ngcloud.app/movie/astra.m3u8";
+    const hindiUrl = "https://cdn2.ngcloud.app/movie/hindi.m3u8";
+    const koreanUrl = "https://cdn2.ngcloud.app/movie/parasite-ko.m3u8";
+    const bbAtlasUrl = "https://cdn2.ngcloud.app/tv/bb-s1e1.m3u8";
+
+    expect(decryptVidRockUrl(encryptVidRock(atlasUrl))).toBe(atlasUrl);
+    expect(decryptVidRockUrl("short")).toBeNull();
+
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("api.themoviedb.org/3/movie/603?")) {
+        return Response.json({ title: "The Matrix", original_language: "en", genres: [], external_ids: { imdb_id: "tt0133093" } });
+      }
+      if (u.includes("api.themoviedb.org/3/tv/1396?")) {
+        return Response.json({
+          name: "Breaking Bad",
+          original_language: "en",
+          genres: [],
+          seasons: [{ season_number: 1, episode_count: 7 }],
+          external_ids: { imdb_id: "tt0903747" },
+        });
+      }
+      if (u.startsWith("https://vidlink.pro/api/b/movie/")) {
+        return Response.json({
+          stream: {
+            qualities: { "360": { url: "https://ailok.pe/info/The Matrix-480P-h265", type: "mp4" } },
+          },
+        });
+      }
+      if (u.startsWith("https://vidlink.pro/api/b/tv/") && u.includes("/1/1")) {
+        return Response.json({
+          stream: {
+            qualities: { "720": { url: "https://bcdn.hakunaymatata.com/resource/h265/bb-s1e1.mp4", type: "mp4", codecName: "hevc" } },
+          },
+        });
+      }
+      if (u.includes("vixsrc.to/api/")) {
+        return Response.json({ src: "https://vixsrc.to/embed/movie/603" });
+      }
+      if (u.includes("vixsrc.to/embed/")) {
+        return new Response(`<script>window.masterPlaylist = { url: "https://vixsrc.to/playlist/603", token: "t", expires: "9" };</script>`, { status: 200 });
+      }
+      if (u.includes("vixsrc.to/playlist/")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (u.startsWith("https://screenfetch4.cyou/")) {
+        return Response.json({ src: "https://screenfetch4.cyou/container/603" });
+      }
+      if (u === "https://screenfetch4.cyou/container/603") {
+        return new Response('"playerUrl":"https://screenfetch4.cyou/player/603"', { status: 200 });
+      }
+      if (u === "https://screenfetch4.cyou/player/603") {
+        return new Response('<script>window.CONFIG = {"apiToken":""};</script>', { status: 200 });
+      }
+      if (u === "https://vidrock.net/api/movie/603") {
+        return Response.json({
+          Nova: { url: encryptVidRock(novaUrl), language: "English", type: "hls" },
+          Astra: { url: encryptVidRock(astraUrl), language: "English", type: "hls" },
+          Elara: { url: encryptVidRock(hindiUrl), language: "Hindi", type: "hls" },
+          Atlas: { url: encryptVidRock(atlasUrl), language: "English", type: "hls" },
+          Lyra: { url: encryptVidRock(lyraUrl), language: "English", type: "hls" },
+        });
+      }
+      if (u === "https://vidrock.net/api/movie/496243") {
+        return Response.json({
+          Atlas: { url: encryptVidRock(atlasUrl), language: "English", type: "hls" },
+          Lyra: { url: encryptVidRock(koreanUrl), language: "Korean", type: "hls" },
+        });
+      }
+      if (u === "https://vidrock.net/api/tv/1396/1/1") {
+        return Response.json({
+          Atlas: { url: encryptVidRock(bbAtlasUrl), language: "English", type: "hls" },
+        });
+      }
+      if ([atlasUrl, lyraUrl, koreanUrl, bbAtlasUrl].includes(u)) {
+        return new Response("#EXTM3U\n#EXT-X-VERSION:3\nhttps://seg.test/0.ts\n", {
+          status: 200,
+          headers: { "content-type": "application/vnd.apple.mpegurl" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const vrMatrix = await resolveVidRockStream(fakeFetch, "603", false, null, null, 4000, "en");
+    expect(vrMatrix?.streamUrl).toBe(atlasUrl);
+    expect(vrMatrix?.alternates.map((a) => [a.label, a.url])).toEqual([["Server 2 (VidRock Lyra)", lyraUrl]]);
+
+    const vrKorean = await resolveVidRockStream(fakeFetch, "496243", false, null, null, 4000, "ko");
+    expect(vrKorean?.streamUrl).toBe(koreanUrl);
+
+    const adapter = createFilmpireAdapter({
+      fetch: fakeFetch,
+      extras: () => ({ listed: Promise.resolve([]), romanian: Promise.resolve([]), dub: Promise.resolve(undefined) }),
+      extrasGraceMs: 10,
+      probeStreamHost: false,
+    });
+
+    const movieRes = await adapter.resolve(new URL("https://filmpire.sc/watch/603"));
+    expect(movieRes.status).toBe("success");
+    if (movieRes.status === "success") {
+      expect(movieRes.media.stream.directUrl).toBe(atlasUrl);
+      expect(movieRes.media.alternates?.[0]?.label).toBe("Server 2 (VidRock Lyra)");
+    }
+
+    const hevcTvRes = await adapter.resolve(new URL("https://filmpire.sc/watch/1396?s=1&e=1"));
+    expect(hevcTvRes.status).toBe("success");
+    if (hevcTvRes.status === "success") {
+      expect(hevcTvRes.media.stream.directUrl).toBe("https://bcdn.hakunaymatata.com/resource/h265/bb-s1e1.mp4");
+      expect(hevcTvRes.media.alternates?.[0]?.label).toBe("Server 2 (VidRock)");
+      expect(hevcTvRes.media.alternates?.[0]?.stream.directUrl).toBe(bbAtlasUrl);
+    }
   });
 });
 
