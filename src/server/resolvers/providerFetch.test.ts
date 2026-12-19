@@ -136,6 +136,31 @@ describe("providerFetch", () => {
     expect(Date.now() - started).toBeLessThan(3000);
   });
 
+  it("forwards JSON POST bodies without hedging and still blocks private addresses", async () => {
+    const calls: Array<{ method?: string; contentType?: string; body: string }> = [];
+    handler = (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        calls.push({ method: req.method, contentType: req.headers["content-type"], body });
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: 200, result: { file: "https://cdn.test/master.m3u8" } }));
+      });
+    };
+
+    const fetcher = providerFetch(loopbackOnly);
+    const res = await fetcher(`${base}/dec`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "ENC", agent: "UA" }),
+    });
+    expect(res.ok).toBe(true);
+    expect(await res.json()).toEqual({ status: 200, result: { file: "https://cdn.test/master.m3u8" } });
+    expect(calls).toEqual([{ method: "POST", contentType: "application/json", body: JSON.stringify({ text: "ENC", agent: "UA" }) }]);
+
+    expect((await failure(providerFetch()(`${base}/dec`, { method: "POST", body: "{}" }))).code).toBe("blocked");
+  });
+
   describe("only to public addresses", () => {
     it("turns away an address written out, in any of its spellings", async () => {
       handler = (_req, res) => res.writeHead(200, { "content-type": "text/plain" }).end("secret");

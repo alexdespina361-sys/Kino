@@ -620,16 +620,26 @@ export async function resolveVidRockStream(
       const norm = normalizeLang(lang);
       return norm === orig;
     };
+    const isEnglishOrOriginal = (lang?: string): boolean => {
+      if (!lang || /original/i.test(lang)) return true;
+      return normalizeLang(lang) === "en";
+    };
 
-    const candidates = Object.entries(data)
-      .filter(([name, entry]) => Boolean(entry && typeof entry.url === "string" && entry.url) && !/^(?:nova|astra)$/i.test(name) && matchesLanguage(entry.language))
-      .sort(([a], [b]) => {
-        const ia = VIDROCK_SERVER_ORDER.indexOf(a.toLowerCase() as (typeof VIDROCK_SERVER_ORDER)[number]);
-        const ib = VIDROCK_SERVER_ORDER.indexOf(b.toLowerCase() as (typeof VIDROCK_SERVER_ORDER)[number]);
-        const ra = ia >= 0 ? ia : VIDROCK_SERVER_ORDER.length;
-        const rb = ib >= 0 ? ib : VIDROCK_SERVER_ORDER.length;
-        return ra - rb;
-      });
+    const usable = Object.entries(data).filter(
+      ([name, entry]) => Boolean(entry && typeof entry.url === "string" && entry.url) && !/^(?:nova|astra)$/i.test(name),
+    );
+    const exactMatches = usable.filter(([, entry]) => matchesLanguage(entry.language));
+    const fallbackEnglish =
+      exactMatches.length === 0 && orig !== "en"
+        ? usable.filter(([, entry]) => isEnglishOrOriginal(entry.language))
+        : [];
+    const candidates = (exactMatches.length > 0 ? exactMatches : fallbackEnglish).sort(([a], [b]) => {
+      const ia = VIDROCK_SERVER_ORDER.indexOf(a.toLowerCase() as (typeof VIDROCK_SERVER_ORDER)[number]);
+      const ib = VIDROCK_SERVER_ORDER.indexOf(b.toLowerCase() as (typeof VIDROCK_SERVER_ORDER)[number]);
+      const ra = ia >= 0 ? ia : VIDROCK_SERVER_ORDER.length;
+      const rb = ib >= 0 ? ib : VIDROCK_SERVER_ORDER.length;
+      return ra - rb;
+    });
 
     const verified: Array<{ name: string; url: string; referer: string }> = [];
     for (const [name, entry] of candidates.slice(0, 4)) {
@@ -1089,6 +1099,8 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
   const inFlightHostProbes = new Map<string, Promise<boolean>>();
   const BLOCKED_HOST_TTL_MS = 5 * 60_000;
   const OK_HOST_TTL_MS = 2 * 60_000;
+  const SCREENFETCH_TURNSTILE_TTL_MS = 5 * 60_000;
+  let screenfetchTurnstileUntil = 0;
   const isBlockedHost = async (streamUrl: string, referer: string): Promise<boolean> => {
     let hostname: string;
     try {
@@ -2151,6 +2163,11 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
       }
 
       // 3. Request embed player from screenfetch4 / vidsrc
+      if (Date.now() < screenfetchTurnstileUntil) {
+        const fb = await runFallback();
+        if (fb) return fb;
+        return { status: "unsupported", reason: "No video stream is currently available for this title." };
+      }
       const tvQuery = s && e ? `&s=${encodeURIComponent(s)}&e=${encodeURIComponent(e)}` : "";
       let containerUrl: string | undefined;
 
@@ -2239,9 +2256,14 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
           api?: string;
           apiToken?: string;
           rateLimited?: boolean;
+          turnstile?: boolean;
           mediaType?: string;
           streamBase?: string;
         };
+
+        if (config.turnstile && !config.apiToken) {
+          screenfetchTurnstileUntil = Date.now() + SCREENFETCH_TURNSTILE_TTL_MS;
+        }
 
         if (config.rateLimited || !config.apiToken) {
           const fb = await runFallback();

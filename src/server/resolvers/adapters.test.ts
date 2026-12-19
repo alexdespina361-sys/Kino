@@ -1931,6 +1931,86 @@ describe("VidLink and VixSrc playback hardening", () => {
       expect(hevcTvRes.media.alternates?.[0]?.stream.directUrl).toBe(bbAtlasUrl);
     }
   });
+
+  it("matches Hindi/regional VidRock languages, allows English fallback only when exact language is absent, and caches Screenfetch4 Turnstile", async () => {
+    const vidrockKey = Buffer.from("7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f", "hex");
+    const encryptVidRock = (plainUrl: string) => {
+      const iv = Buffer.alloc(12, 9);
+      const cipher = createCipheriv("aes-256-gcm", vidrockKey, iv);
+      const enc = Buffer.concat([cipher.update(plainUrl, "utf8"), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return Buffer.concat([iv, enc, tag]).toString("base64url");
+    };
+
+    const hindiStream = "https://img1.fcxmb.com/hls_mps/ramayana/index.m3u8";
+    const spanishFallback = "https://cdn2.ngcloud.app/movie/accidental-en.m3u8";
+    let screenfetchCalls = 0;
+
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("api.themoviedb.org/3/movie/101?")) {
+        return Response.json({ title: "Turnstile One", original_language: "hu", genres: [] });
+      }
+      if (u.includes("api.themoviedb.org/3/movie/102?")) {
+        return Response.json({ title: "Turnstile Two", original_language: "hu", genres: [] });
+      }
+      if (u.startsWith("https://vidrock.net/api/movie/656908")) {
+        return Response.json({
+          Lyra: { url: encryptVidRock(hindiStream), language: "Hindi", type: "hls" },
+          Elara: { url: encryptVidRock("https://img1.fcxmb.com/hls_mps/ramayana-te/index.m3u8"), language: "Telugu", type: "hls" },
+        });
+      }
+      if (u.startsWith("https://vidrock.net/api/movie/1632181")) {
+        return Response.json({
+          Atlas: { url: encryptVidRock(spanishFallback), language: "English", type: "hls" },
+        });
+      }
+      if (u.startsWith("https://vidrock.net/api/movie/1481600")) {
+        return Response.json({
+          Lyra: { url: encryptVidRock(hindiStream), language: "Hindi", type: "hls" },
+        });
+      }
+      if ([hindiStream, spanishFallback].includes(u)) {
+        return new Response("#EXTM3U\n#EXT-X-VERSION:3\nhttps://seg.test/0.ts\n", {
+          status: 200,
+          headers: { "content-type": "application/vnd.apple.mpegurl" },
+        });
+      }
+      if (u.startsWith("https://screenfetch4.cyou/vs_src.php")) {
+        screenfetchCalls += 1;
+        return Response.json({ src: "https://screenfetch4.cyou/container/turnstile" });
+      }
+      if (u === "https://screenfetch4.cyou/container/turnstile") {
+        return new Response('"playerUrl":"https://screenfetch4.cyou/player/turnstile"', { status: 200 });
+      }
+      if (u === "https://screenfetch4.cyou/player/turnstile") {
+        return new Response('<script>window.CONFIG = {"turnstile":true,"apiToken":""};</script>', { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const vrHindi = await resolveVidRockStream(fakeFetch, "656908", false, null, null, 4000, "hi");
+    expect(vrHindi?.streamUrl).toBe(hindiStream);
+
+    const vrSpanish = await resolveVidRockStream(fakeFetch, "1632181", false, null, null, 4000, "es");
+    expect(vrSpanish?.streamUrl).toBe(spanishFallback);
+
+    const vrHungarian = await resolveVidRockStream(fakeFetch, "1481600", false, null, null, 4000, "hu");
+    expect(vrHungarian).toBeNull();
+
+    const adapter = createFilmpireAdapter({
+      fetch: fakeFetch,
+      extras: () => ({ listed: Promise.resolve([]), romanian: Promise.resolve([]), dub: Promise.resolve(undefined) }),
+      extrasGraceMs: 10,
+      probeStreamHost: false,
+    });
+
+    const first = await adapter.resolve(new URL("https://filmpire.sc/watch/101"));
+    const second = await adapter.resolve(new URL("https://filmpire.sc/watch/102"));
+    expect(first.status).toBe("unsupported");
+    expect(second.status).toBe("unsupported");
+    expect(screenfetchCalls).toBe(1);
+  });
 });
 
 
