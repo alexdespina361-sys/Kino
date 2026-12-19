@@ -428,3 +428,63 @@ describe("assertAllowedUrl", () => {
     "http://[::ffff:127.0.0.1]/", "http://[fd00::1]/", "http://[fe80::1]/",
   ])("blocks address literal: %s", (url) => expect(code(url)).toBe("blocked"));
 });
+
+describe("safeFetch POST requests", () => {
+  it("sends POST body with content-length, does not hedge, follows 302 as GET, and guards private addresses", async () => {
+    const seen: Array<{ method?: string; contentLength?: string; body: string; url?: string }> = [];
+    handler = (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        seen.push({ method: req.method, contentLength: req.headers["content-length"], body, url: req.url });
+        if (req.url === "/redirect") {
+          res.writeHead(302, { location: "/after" }).end();
+          return;
+        }
+        if (req.url === "/slow") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write('{"ok":');
+          setTimeout(() => res.end("true}"), 180);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ echoed: body }));
+      });
+    };
+
+    const payload = JSON.stringify({ text: "hello", agent: "ua" });
+    const postRes = await safeFetch(`${base}/echo`, {
+      ...loopbackOnly,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    expect(postRes.status).toBe(200);
+    expect(JSON.parse(postRes.body)).toEqual({ echoed: payload });
+    expect(seen[0]).toMatchObject({ method: "POST", contentLength: String(Buffer.byteLength(payload)), body: payload });
+
+    const beforeSlow = seen.length;
+    const slowRes = await safeFetch(`${base}/slow`, {
+      ...loopbackOnly,
+      method: "POST",
+      hedgeAfterMs: 40,
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(JSON.parse(slowRes.body)).toEqual({ ok: true });
+    expect(seen.length - beforeSlow).toBe(1);
+
+    const beforeRedirect = seen.length;
+    const redirRes = await safeFetch(`${base}/redirect`, {
+      ...loopbackOnly,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"x":1}',
+    });
+    expect(redirRes.status).toBe(200);
+    expect(seen[beforeRedirect]?.method).toBe("POST");
+    expect(seen[beforeRedirect + 1]).toMatchObject({ method: "GET", url: "/after", body: "" });
+
+    expect((await failure(safeFetch(`${base}/echo`, { method: "POST", body: "{}" }))).code).toBe("blocked");
+  });
+});

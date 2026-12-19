@@ -77,6 +77,10 @@ export interface SafeFetchOptions {
   anyType?: boolean;
   /** Ends the request when it aborts, as the timeout does. */
   signal?: AbortSignal;
+  /** HTTP method (default: "GET"). POST disables hedging and follows 301/302/303 as GET. */
+  method?: "GET" | "POST";
+  /** Request body for POST requests. */
+  body?: string | Buffer;
 }
 
 export interface FetchedPage {
@@ -136,11 +140,20 @@ export type net_lookup = (
   callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void,
 ) => void;
 
-function get(url: URL, headers: Record<string, string>, lookup: net_lookup, signal: AbortSignal, connectTimeoutMs: number, timing: FetchTiming): Promise<http.IncomingMessage> {
+function sendRequest(
+  url: URL,
+  method: "GET" | "POST",
+  headers: Record<string, string>,
+  body: Buffer | undefined,
+  lookup: net_lookup,
+  signal: AbortSignal,
+  connectTimeoutMs: number,
+  timing: FetchTiming,
+): Promise<http.IncomingMessage> {
   const lib = url.protocol === "https:" ? https : http;
   const started = performance.now();
   return new Promise((resolve, reject) => {
-    const req = lib.request(url, { method: "GET", headers, lookup, signal }, (res) => {
+    const req = lib.request(url, { method, headers, lookup, signal }, (res) => {
       timing.firstByteMs = performance.now() - started;
       resolve(res);
     });
@@ -164,7 +177,8 @@ function get(url: URL, headers: Record<string, string>, lookup: net_lookup, sign
       socket.once("close", () => clearTimeout(waiting));
     });
     req.on("error", reject);
-    req.end();
+    if (method === "POST" && body !== undefined) req.end(body);
+    else req.end();
   });
 }
 
@@ -194,6 +208,15 @@ export const safeFetch: SafeFetch = async (input, options = {}) => {
     throw new SafeFetchError("invalid_url", "not a URL");
   }
 
+  const initialMethod: "GET" | "POST" = options.method === "POST" ? "POST" : "GET";
+  const initialBody =
+    initialMethod === "POST" && options.body !== undefined
+      ? Buffer.isBuffer(options.body)
+        ? options.body
+        : Buffer.from(options.body, "utf8")
+      : undefined;
+  const effectiveHedge = initialMethod === "POST" ? 0 : hedgeAfterMs;
+
   const firstHeaders: Record<string, string> = {
     "user-agent": options.userAgent ?? "Mozilla/5.0 (compatible; PhoneToTvResolver/0.1)",
     accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5",
@@ -202,17 +225,22 @@ export const safeFetch: SafeFetch = async (input, options = {}) => {
   };
   for (const [name, value] of Object.entries(options.headers ?? {})) firstHeaders[name.toLowerCase()] = value;
   firstHeaders["accept-encoding"] = "identity";
+  if (initialMethod === "POST" && initialBody !== undefined && firstHeaders["content-length"] === undefined) {
+    firstHeaders["content-length"] = String(initialBody.byteLength);
+  }
 
   /** One request for the page, redirects followed, within `signal` (the whole-request time and the caller's, plus this request's own when it is one of several). */
   const attempt = async (signal: AbortSignal, onStall?: () => void): Promise<FetchedPage> => {
     let timing: FetchTiming = {};
     let url = start;
+    let method: "GET" | "POST" = initialMethod;
+    let reqBody: Buffer | undefined = initialBody;
     let headers = { ...firstHeaders };
     try {
       for (let hop = 0; hop <= maxRedirects; hop++) {
         assertAllowedUrl(url, isAllowedAddress);
         timing = {};
-        const res = await get(url, headers, lookup, signal, connectTimeoutMs, timing);
+        const res = await sendRequest(url, method, headers, reqBody, lookup, signal, connectTimeoutMs, timing);
 
         const status = res.statusCode ?? 0;
         timing.status = status;
@@ -228,6 +256,12 @@ export const safeFetch: SafeFetch = async (input, options = {}) => {
             throw new SafeFetchError("invalid_url", "bad redirect");
           }
           if (next.origin !== url.origin) headers = withoutCredentials(headers);
+          if (method === "POST" && (status === 301 || status === 302 || status === 303)) {
+            method = "GET";
+            reqBody = undefined;
+            delete headers["content-length"];
+            delete headers["content-type"];
+          }
           url = next;
           continue;
         }
@@ -242,7 +276,7 @@ export const safeFetch: SafeFetch = async (input, options = {}) => {
           res.destroy(); // media / binary: report the type, never download it
           return { url, status, contentType, body: "", truncated: false, timing };
         }
-        const read = await readCapped(res, maxBytes, idleTimeoutMs, timing, hedgeAfterMs, onStall);
+        const read = await readCapped(res, maxBytes, idleTimeoutMs, timing, effectiveHedge, onStall);
         return { url, status, contentType, body: textual ? read.bytes.toString("utf8") : "", truncated: read.truncated, ...(options.anyType ? { bytes: read.bytes } : {}), timing };
       }
       throw new SafeFetchError("too_many_redirects", "too many redirects");
@@ -260,7 +294,7 @@ export const safeFetch: SafeFetch = async (input, options = {}) => {
   };
 
   try {
-    if (!hedgeAfterMs) return await attempt(controller.signal);
+    if (!effectiveHedge) return await attempt(controller.signal);
     return await hedged(attempt, controller.signal, maxHedges);
   } finally {
     clearTimeout(timer);

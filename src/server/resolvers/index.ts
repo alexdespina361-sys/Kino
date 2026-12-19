@@ -31,7 +31,7 @@ export function createResolver({ log, allowPrivateNetwork = false, adapters, reg
   const generic = createGenericResolver({ fetch: safeFetch, fetchOptions });
   // (The adapters ask the sites they are made for, and those name the next address to ask: they are held to the same addresses as a pasted link.)
   const providers = providerFetch(fetchOptions);
-  const activeAdapters = adapters ?? [createFilmpireAdapter({ fetch: providers }), createSitefilmeAdapter(), createAnimeHeavenAdapter({ fetch: providers }), createHiAnimeAdapter({ fetch: providers })];
+  const activeAdapters = adapters ?? [createFilmpireAdapter({ fetch: providers, probeStreamHost: true }), createSitefilmeAdapter(), createAnimeHeavenAdapter({ fetch: providers }), createHiAnimeAdapter({ fetch: providers })];
   const fromEnv = deadlineFromEnv();
   const options: RegistryOptions = { ...(fromEnv !== undefined ? { deadlineMs: fromEnv } : {}), ...registry };
   return new ResolverRegistry(activeAdapters, generic, log, Date.now, options).resolve;
