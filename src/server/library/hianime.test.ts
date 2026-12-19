@@ -1,5 +1,7 @@
+import { createCipheriv } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  decryptMegaPlayEncLocal,
   deobfuscateZokoBlob,
   extractMegaPlayStream,
   extractZokoStream,
@@ -530,5 +532,52 @@ describe("hianime library", () => {
     });
     expect(blockSubPromoteDub?.type).toBe("dub");
     expect(blockSubPromoteDub?.stream.src).toBe("https://hls1.drama1.cfd/p/dub.m3u8?v=2");
+  });
+
+  it("decrypts MegaPlay enc payloads locally with HMAC token signing and falls back to enc-dec.app only on local failure", async () => {
+    const keyBuf = Buffer.alloc(32);
+    Buffer.from("i?LMTAx0Q6,:}50U", "utf8").copy(keyBuf);
+    const ivBuf = Buffer.alloc(16);
+    Buffer.from("W0;27ToaUpl_P%'c", "utf8").copy(ivBuf);
+    const encryptEnc = (plain: string) => {
+      const cipher = createCipheriv("aes-256-cbc", keyBuf, ivBuf);
+      return Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]).toString("base64url");
+    };
+
+    const rawM3u8 = "https://fetch1.nexabloom.top/anime/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/master.m3u8";
+    const encValid = encryptEnc(JSON.stringify({ file: rawM3u8 }));
+    const localOut = decryptMegaPlayEncLocal(encValid, 1_700_000_000);
+    expect(localOut?.startsWith(`${rawM3u8}?token=`)).toBe(true);
+    expect(decryptMegaPlayEncLocal("not-valid-enc")).toBeNull();
+
+    let encDecCalls = 0;
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u === "https://megaplay.buzz/stream/s-2/10789/sub?s=tcdn") {
+        return { ok: true, text: async () => '<div data-id="555"></div>' };
+      }
+      if (u === "https://megaplay.buzz/stream/getSources?id=555") {
+        return { ok: true, json: async () => ({ enc: encValid, tracks: [] }) };
+      }
+      if (u === "https://megaplay.buzz/stream/s-2/99999/sub?s=tcdn") {
+        return { ok: true, text: async () => '<div data-id="666"></div>' };
+      }
+      if (u === "https://megaplay.buzz/stream/getSources?id=666") {
+        return { ok: true, json: async () => ({ enc: "ROTATED_KEY_BLOB", tracks: [] }) };
+      }
+      if (u === "https://enc-dec.app/api/dec-megaplay") {
+        encDecCalls += 1;
+        return { ok: true, json: async () => ({ status: 200, result: { file: "https://fetch1.nexabloom.top/fallback/master.m3u8" } }) };
+      }
+      return { ok: false, status: 404 };
+    }) as unknown as typeof fetch;
+
+    const localRes = await extractMegaPlayStream("https://megaplay.buzz/stream/s-2/10789/sub?s=tcdn", fakeFetch);
+    expect(localRes?.src.startsWith(`${rawM3u8}?token=`)).toBe(true);
+    expect(encDecCalls).toBe(0);
+
+    const fallbackRes = await extractMegaPlayStream("https://megaplay.buzz/stream/s-2/99999/sub?s=tcdn", fakeFetch);
+    expect(fallbackRes?.src).toBe("https://fetch1.nexabloom.top/fallback/master.m3u8");
+    expect(encDecCalls).toBe(1);
   });
 });

@@ -1,4 +1,4 @@
-import { createCipheriv } from "node:crypto";
+import { createCipheriv, createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAnimeHeavenAdapter } from "./adapters/animeheaven";
@@ -6,9 +6,11 @@ import { createHiAnimeAdapter } from "./adapters/hianime";
 import {
   absoluteEpisodeOf,
   createFilmpireAdapter,
+  decryptVidNestPayload,
   decryptVidRockUrl,
   nextEpisodeOf,
   resolveVidLinkStream,
+  resolveVidNestStream,
   resolveVidRockStream,
   resolveVixSrcStream,
 } from "./adapters/filmpire";
@@ -2010,6 +2012,150 @@ describe("VidLink and VixSrc playback hardening", () => {
     expect(first.status).toBe("unsupported");
     expect(second.status).toBe("unsupported");
     expect(screenfetchCalls).toBe(1);
+  });
+
+  it("attaches full sub dialogue tracks with origin referer and normalized languages to both Japanese (Sub) and English Dub", async () => {
+    const megaSub = "https://megaplay.buzz/stream/s-2/50501/sub?s=tcdn";
+    const megaDub = "https://megaplay.buzz/stream/s-2/50501/dub?s=tcdn";
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("api.themoviedb.org/3/tv/1429?")) {
+        return Response.json({
+          name: "Attack on Titan Test",
+          original_language: "ja",
+          genres: [{ id: 16 }],
+          seasons: [{ season_number: 1, episode_count: 25 }],
+          external_ids: { imdb_id: "tt2560140" },
+        });
+      }
+      if (u.includes("hianime.at/search")) {
+        return new Response('<div class="film_list-wrap"><h3 class="film-name"><a href="/aot-5050" title="Attack on Titan Test"></a></h3></div>', { status: 200 });
+      }
+      if (u.includes("/api/theme/episode/list/5050")) {
+        return Response.json({ html: '<a class="ep-item" data-id="7777" data-number="1" title="Ep 1"></a>' });
+      }
+      if (u.includes("/api/theme/episode/servers?episodeId=7777")) {
+        return Response.json({
+          html: `
+            <div class="server-item" data-type="sub" data-server-name="HD-1" data-hash="${Buffer.from(megaSub).toString("base64")}"></div>
+            <div class="server-item" data-type="dub" data-server-name="HD-1" data-hash="${Buffer.from(megaDub).toString("base64")}"></div>
+          `,
+        });
+      }
+      if (u === megaSub) return new Response('<div data-id="111"></div>', { status: 200 });
+      if (u === megaDub) return new Response('<div data-id="222"></div>', { status: 200 });
+      if (u === "https://megaplay.buzz/stream/getSources?id=111") {
+        return Response.json({
+          sources: [{ file: "https://fetch1.nexabloom.top/aot/sub.m3u8" }],
+          tracks: [
+            { file: "https://subs.mysubsplay.com/en.vtt", label: "English", kind: "captions" },
+            { file: "https://subs.mysubsplay.com/fr.vtt", label: "French (France)", kind: "captions" },
+            { file: "https://subs.mysubsplay.com/es.vtt", label: "Spanish (Latin America)", kind: "captions" },
+          ],
+        });
+      }
+      if (u === "https://megaplay.buzz/stream/getSources?id=222") {
+        return Response.json({
+          sources: [{ file: "https://fetch1.nexabloom.top/aot/dub.m3u8" }],
+          tracks: [{ file: "https://subs.mysubsplay.com/signs.vtt", label: "English", kind: "captions" }],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const adapter = createFilmpireAdapter({
+      fetch: fakeFetch,
+      extras: () => ({ listed: Promise.resolve([]), romanian: Promise.resolve([]), dub: Promise.resolve(undefined) }),
+      extrasGraceMs: 10,
+      probeStreamHost: false,
+    });
+
+    const dubRes = await adapter.resolve(new URL("https://filmpire.sc/watch/1429?s=1&e=1&audio=eng"));
+    expect(dubRes.status).toBe("success");
+    if (dubRes.status === "success") {
+      expect(dubRes.media.sourceLabel).toBe("English Dub");
+      expect(dubRes.media.subtitles?.some((s) => s.url.includes("en.vtt") && s.url.includes(encodeURIComponent("https://megaplay.buzz/")))).toBe(true);
+      expect(dubRes.media.subtitles?.some((s) => s.lang === "fr" && s.url.includes("fr.vtt"))).toBe(true);
+      expect(dubRes.media.subtitles?.some((s) => s.lang === "es" && s.url.includes("es.vtt"))).toBe(true);
+      expect(dubRes.media.alternates?.[0]?.label).toBe("Japanese (Sub)");
+      expect(dubRes.media.alternates?.[0]?.subtitles?.length).toBe(dubRes.media.subtitles?.length);
+    }
+
+    const subRes = await adapter.resolve(new URL("https://filmpire.sc/watch/1429?s=1&e=1"));
+    expect(subRes.status).toBe("success");
+    if (subRes.status === "success") {
+      expect(subRes.media.sourceLabel).toBe("Japanese (Sub)");
+      expect(subRes.media.alternates?.[0]?.label).toBe("English Dub");
+      expect(subRes.media.alternates?.[0]?.subtitles?.length).toBe(subRes.media.subtitles?.length);
+    }
+  });
+
+  it("decrypts VidNest v2 payloads, falls back across flixhq/yflix with embedded subtitles, and rescues movies missed by VidLink/VixSrc/Screenfetch4/VidRock", async () => {
+    const vidnestSecret = "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2";
+    const encryptVidNest = (payload: object, nonce = "nonce-test-1") => {
+      const key = createHash("sha256").update(`${nonce}|${vidnestSecret}`).digest();
+      const iv = Buffer.alloc(12, 3);
+      const cipher = createCipheriv("aes-256-gcm", key, iv);
+      const enc = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return { v: 2, n: nonce, d: Buffer.concat([iv, enc, tag]).toString("base64url") };
+    };
+
+    const rawPayload = { url: "https://ss-cf.test/hls/master.m3u8", subtitles: [{ lang: "English (US)", url: "https://ss-cf.test/sub/en.vtt" }] };
+    expect(decryptVidNestPayload(encryptVidNest(rawPayload))).toEqual(rawPayload);
+    expect(decryptVidNestPayload({ v: 2, n: "bad", d: "short" })).toBeNull();
+
+    const yflixUrl = "https://pwcloud.test/hls/godfather.m3u8";
+    const fakeFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("api.themoviedb.org/3/movie/238?")) {
+        return Response.json({ title: "The Godfather", original_language: "en", genres: [], external_ids: { imdb_id: "tt0068646" } });
+      }
+      if (u.startsWith("https://screenfetch4.cyou/") || u.startsWith("https://vidsrc.me/")) {
+        return Response.json({ src: "" });
+      }
+      if (u.startsWith("https://vidlink.pro/") || u.startsWith("https://vixsrc.to/") || u.startsWith("https://vidrock.net/")) {
+        return new Response("not found", { status: 404 });
+      }
+      if (u.startsWith("https://promox.vidnest.fun/flixhq/movie/238")) {
+        return Response.json(encryptVidNest({ url: "https://dead.test/master.m3u8" }));
+      }
+      if (u.startsWith("https://promox.vidnest.fun/yflix/movie/238")) {
+        return Response.json(
+          encryptVidNest({
+            url: yflixUrl,
+            headers: { Referer: "https://pwcloud.test/" },
+            subtitles: [{ label: "English (SDH)", url: "https://pwcloud.test/subs/en.vtt" }],
+          }),
+        );
+      }
+      if (u === yflixUrl) {
+        return new Response("#EXTM3U\n#EXT-X-VERSION:3\nhttps://pwcloud.test/seg/0.ts\n", {
+          status: 200,
+          headers: { "content-type": "application/vnd.apple.mpegurl" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const directVn = await resolveVidNestStream(fakeFetch, "238", false, null, null, 4000);
+    expect(directVn?.streamUrl).toBe(yflixUrl);
+    expect(directVn?.referer).toBe("https://pwcloud.test/");
+    expect(directVn?.subtitles[0]?.lang).toBe("en");
+    expect(directVn?.subtitles[0]?.url).toContain(encodeURIComponent("https://pwcloud.test/"));
+
+    const adapter = createFilmpireAdapter({
+      fetch: fakeFetch,
+      extras: () => ({ listed: Promise.resolve([]), romanian: Promise.resolve([]), dub: Promise.resolve(undefined) }),
+      extrasGraceMs: 10,
+      probeStreamHost: false,
+    });
+    const res = await adapter.resolve(new URL("https://filmpire.sc/watch/238"));
+    expect(res.status).toBe("success");
+    if (res.status === "success") {
+      expect(res.media.stream.directUrl).toBe(yflixUrl);
+      expect(res.media.subtitles?.[0]?.lang).toBe("en");
+    }
   });
 });
 
