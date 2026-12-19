@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createFilmpireAdapter, listedSubtitles, subtitleQualityScore, finalSubtitles, type ExtrasAsk, type ExtrasLookup } from "./adapters/filmpire";
+import { createFilmpireAdapter, listedSubtitles, subtitleQualityScore, finalSubtitles, vdrkSubtitles, type ExtrasAsk, type ExtrasLookup } from "./adapters/filmpire";
 
 /*
  * What the filmpire adapter does around the stream it finds: the extras (the subtitle sites' lists and the Romanian subtitles) are asked for while the
@@ -279,5 +279,44 @@ describe("subtitle quality scoring and ranking", () => {
       `/api/proxy?url=${encodeURIComponent("https://subs.example/unnamed.srt")}&format=vtt`,
     ]);
     expect(subs[2]?.label).toBe("English (3) · OpenSubtitles");
+  });
+
+  it("falls back from sub.vdrk.site /v2 to /v1 and preserves fast listed English subtitles when fallback hangs", async () => {
+    const vdrkFetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("sub.vdrk.site/v2/movie/969681")) {
+        return new Response(JSON.stringify({ error: "No subtitles found" }), { status: 404 });
+      }
+      if (u.includes("sub.vdrk.site/v1/movie/969681")) {
+        return Response.json([{ label: "English", file: "https://cache.vdrk.site/v1/vtt/movie/969681/English.vtt" }]);
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const vdrkSubs = await vdrkSubtitles(vdrkFetch, "969681", false);
+    expect(vdrkSubs).toEqual([
+      {
+        id: 6000,
+        url: `/api/proxy?url=${encodeURIComponent("https://cache.vdrk.site/v1/vtt/movie/969681/English.vtt")}&format=vtt`,
+        label: "English",
+        lang: "en",
+      },
+    ]);
+
+    const net = sites();
+    const hangingFallback: ExtrasLookup = () => ({
+      listed: Promise.resolve([
+        { id: 0, url: "/api/proxy?url=https%3A%2F%2Fsubs.example%2Fen.vtt&format=vtt", label: "English", lang: "en" },
+      ]),
+      fallback: new Promise(() => {}),
+      romanian: Promise.resolve([]),
+      dub: Promise.resolve(undefined),
+    });
+
+    const res = await createFilmpireAdapter({ fetch: net.fetch, extras: hangingFallback, extrasGraceMs: 40 }).resolve(MOVIE);
+    expect(res.status).toBe("success");
+    if (res.status === "success") {
+      expect(res.media.subtitles?.some((s) => s.lang === "en" && s.label === "English")).toBe(true);
+    }
   });
 });

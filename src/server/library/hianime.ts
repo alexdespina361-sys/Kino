@@ -1,3 +1,4 @@
+import { createDecipheriv, createHmac } from "node:crypto";
 import { remember } from "../boundedMap";
 import { providerFetch } from "../resolvers/providerFetch";
 
@@ -393,6 +394,40 @@ export interface HiAnimeResolveOptions {
   isBlockedHost?: ((src: string, referer: string) => Promise<boolean>) | undefined;
 }
 
+const MEGAPLAY_SOURCE_ENC_KEY = (() => {
+  const buf = Buffer.alloc(32);
+  Buffer.from("i?LMTAx0Q6,:}50U", "utf8").copy(buf);
+  return buf;
+})();
+const MEGAPLAY_SOURCE_ENC_IV = (() => {
+  const buf = Buffer.alloc(16);
+  Buffer.from("W0;27ToaUpl_P%'c", "utf8").copy(buf);
+  return buf;
+})();
+const MEGAPLAY_CDN_TOKEN_SECRET = "MpCdnT0k3n!9f2K#xQ7vL5mR8wN1pY4s";
+
+export function decryptMegaPlayEncLocal(enc: string, nowSec = Math.floor(Date.now() / 1000)): string | null {
+  try {
+    const cipherBytes = Buffer.from(enc, "base64url");
+    const decipher = createDecipheriv("aes-256-cbc", MEGAPLAY_SOURCE_ENC_KEY, MEGAPLAY_SOURCE_ENC_IV);
+    const plain = Buffer.concat([decipher.update(cipherBytes), decipher.final()]).toString("utf8");
+    const parsed = JSON.parse(plain) as { file?: unknown };
+    if (typeof parsed?.file !== "string" || !/^https?:\/\//i.test(parsed.file)) return null;
+    let file = parsed.file;
+    const match = file.match(/\/([a-f0-9]{32})\/([a-f0-9]{32})\//i);
+    if (match && !/[?&]token=/.test(file)) {
+      const pathKey = `${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}`;
+      const payload = `${nowSec + 3600}|${pathKey}`;
+      const sig = createHmac("sha256", MEGAPLAY_CDN_TOKEN_SECRET).update(payload).digest("base64url");
+      const token = `${Buffer.from(payload, "utf8").toString("base64url")}.${sig}`;
+      file += `${file.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+    }
+    return file;
+  } catch {
+    return null;
+  }
+}
+
 export async function extractMegaPlayStream(
   embedUrl: string,
   fetcher: typeof fetch = providerFetch(),
@@ -432,15 +467,18 @@ export async function extractMegaPlayStream(
 
     let src = data.sources?.find((s) => typeof s.file === "string" && s.file.startsWith("http"))?.file;
     if (!src && typeof data.enc === "string" && data.enc) {
-      const decRes = await fetcher("https://enc-dec.app/api/dec-megaplay", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: data.enc, agent: UA }),
-        signal: AbortSignal.timeout(7000),
-      });
-      if (decRes.ok) {
-        const decData = (await decRes.json().catch(() => null)) as { result?: { file?: string } } | null;
-        src = decData?.result?.file;
+      src = decryptMegaPlayEncLocal(data.enc) ?? undefined;
+      if (!src) {
+        const decRes = await fetcher("https://enc-dec.app/api/dec-megaplay", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: data.enc, agent: UA }),
+          signal: AbortSignal.timeout(7000),
+        });
+        if (decRes.ok) {
+          const decData = (await decRes.json().catch(() => null)) as { result?: { file?: string } } | null;
+          src = decData?.result?.file;
+        }
       }
     }
     if (!src || !src.startsWith("http")) return null;

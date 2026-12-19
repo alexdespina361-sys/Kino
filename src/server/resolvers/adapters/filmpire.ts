@@ -1,4 +1,4 @@
-import { createDecipheriv } from "node:crypto";
+import { createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { isHttpUrl, languageName, normalizeLang, releaseRank, MAX_ALTERNATES, type AlternateSource, type EpisodeRef, type NextEpisode, type SeriesInfo, type SubtitleTrack } from "../../../shared";
 import { withAnimeHint, sourceSkipTimes, type AnimeFacts } from "../../anime/hint";
 import { remember } from "../../boundedMap";
@@ -700,6 +700,136 @@ export async function resolveVidRockStream(
   }
 }
 
+export interface VidNestResolvedStream {
+  streamUrl: string;
+  referer: string;
+  type: "hls";
+  subtitles: SubtitleTrack[];
+  alternates: Array<{ label: string; url: string; referer: string; type: "hls" }>;
+}
+
+const VIDNEST_SECRET = "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2";
+const VIDNEST_SERVERS = ["flixhq", "yflix", "rogflix"] as const;
+
+export function decryptVidNestPayload(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const obj = raw as { v?: unknown; d?: unknown; n?: unknown };
+  if (obj.v !== 2 || typeof obj.d !== "string" || typeof obj.n !== "string") return raw;
+  try {
+    const key = createHash("sha256").update(`${obj.n}|${VIDNEST_SECRET}`).digest();
+    const buf = Buffer.from(obj.d, "base64url");
+    if (buf.length < 28) return null;
+    const iv = buf.subarray(0, 12);
+    const tag = buf.subarray(buf.length - 16);
+    const data = buf.subarray(12, buf.length - 16);
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+    return JSON.parse(plain);
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveVidNestStream(
+  get: typeof fetch,
+  tmdbId: string,
+  isTv: boolean,
+  season?: string | null,
+  episode?: string | null,
+  timeoutMs: number = 4500,
+  isBlockedHost?: (src: string, referer: string) => Promise<boolean>,
+): Promise<VidNestResolvedStream | null> {
+  const s = season || "1";
+  const e = episode || "1";
+  const verified: Array<{ srv: string; url: string; referer: string; subtitles: SubtitleTrack[] }> = [];
+  const seenUrls = new Set<string>();
+
+  for (const srv of VIDNEST_SERVERS) {
+    try {
+      const base = isTv
+        ? `https://promox.vidnest.fun/${srv}/tv/${encodeURIComponent(tmdbId)}/${encodeURIComponent(s)}/${encodeURIComponent(e)}`
+        : `https://promox.vidnest.fun/${srv}/movie/${encodeURIComponent(tmdbId)}`;
+      const apiUrl = `${base}?_n=${encodeURIComponent(randomBytes(16).toString("base64url"))}`;
+      const res = await get(apiUrl, {
+        headers: { "user-agent": UA, referer: "https://vidnest.fun/", origin: "https://vidnest.fun" },
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 3500)),
+      });
+      if (!res.ok) continue;
+      const rawJson = await res.json().catch(() => null);
+      const dec = decryptVidNestPayload(rawJson) as {
+        url?: string;
+        streams?: Array<{ url?: string; headers?: { Referer?: string; referer?: string } }>;
+        sources?: Array<{ url?: string }>;
+        headers?: { Referer?: string; referer?: string };
+        subtitles?: Array<{ lang?: string; label?: string; url?: string }>;
+      } | null;
+      if (!dec || typeof dec !== "object") continue;
+
+      const candidateUrl =
+        (typeof dec.url === "string" && dec.url) ||
+        (typeof dec.streams?.[0]?.url === "string" && dec.streams[0].url) ||
+        (typeof dec.sources?.[0]?.url === "string" && dec.sources[0].url) ||
+        undefined;
+      if (!candidateUrl || !isHttpUrl(candidateUrl) || seenUrls.has(candidateUrl)) continue;
+      const streamReferer =
+        dec.headers?.Referer ||
+        dec.headers?.referer ||
+        dec.streams?.[0]?.headers?.Referer ||
+        dec.streams?.[0]?.headers?.referer ||
+        "https://vidnest.fun/";
+      if (isBlockedHost && (await isBlockedHost(candidateUrl, streamReferer))) continue;
+
+      const checkRes = await get(candidateUrl, {
+        headers: { "user-agent": UA, referer: streamReferer, accept: "*/*" },
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 3000)),
+      });
+      if (!checkRes.ok) {
+        void checkRes.body?.cancel().catch(() => {});
+        continue;
+      }
+      const m3u8 = await checkRes.text();
+      if (!m3u8.includes("#EXTM3U")) continue;
+
+      const subtitles: SubtitleTrack[] = [];
+      let subIdx = 0;
+      for (const sub of dec.subtitles ?? []) {
+        if (!sub?.url || !isHttpUrl(sub.url)) continue;
+        const rawLabel = (sub.label || sub.lang || "en").trim();
+        const baseWord = rawLabel.split(/\s*[\(\[\-–—:]/)[0]?.trim() || rawLabel;
+        const lang = normalizeLang(baseWord) || "en";
+        subtitles.push({
+          id: 5000 + subIdx++,
+          url: `/api/proxy?url=${encodeURIComponent(sub.url)}&referer=${encodeURIComponent(streamReferer)}&format=vtt`,
+          label: (LANG_NAMES[lang] || languageName(lang, "en") || rawLabel).slice(0, 100),
+          lang,
+        });
+      }
+
+      seenUrls.add(candidateUrl);
+      verified.push({ srv, url: candidateUrl, referer: streamReferer, subtitles });
+      if (verified.length >= 2) break;
+    } catch {
+      // ignore failed VidNest server and try next
+    }
+  }
+
+  if (verified.length === 0) return null;
+  const primary = verified[0]!;
+  return {
+    streamUrl: primary.url,
+    referer: primary.referer,
+    type: "hls",
+    subtitles: primary.subtitles,
+    alternates: verified.slice(1).map((v) => ({
+      label: `Server 2 (VidNest ${v.srv})`.slice(0, 60),
+      url: v.url,
+      referer: v.referer,
+      type: "hls",
+    })),
+  };
+}
+
 export interface FilmpireAdapterOptions {
   /** How the sites are asked. Default: `providerFetch()`, which goes to public addresses only and reads no more than a bounded answer. */
   fetch?: typeof fetch;
@@ -728,6 +858,7 @@ export interface ExtrasAsk {
  */
 export interface Extras {
   listed: Promise<SubtitleTrack[]>;
+  fallback?: Promise<SubtitleTrack[]>;
   romanian: Promise<SubtitleTrack[]>;
   dub: Promise<AlternateSource | undefined>;
 }
@@ -898,7 +1029,7 @@ async function movieFallbackSubtitles(ask: ExtrasAsk): Promise<SubtitleTrack[]> 
   return getFallbackSubtitleManager().getMovieSubtitles(ask.imdbId, ask.title);
 }
 
-/** Keyless multi-language TMDB VTT subtitle source (sub.vdrk.site). */
+/** Keyless multi-language TMDB VTT subtitle source (sub.vdrk.site, /v2 with /v1 fallback). */
 export async function vdrkSubtitles(
   get: typeof fetch,
   tmdbId: string,
@@ -906,97 +1037,117 @@ export async function vdrkSubtitles(
   season?: number,
   episode?: number,
 ): Promise<SubtitleTrack[]> {
-  const endpoint =
+  const pathPart =
     isTv && season && episode
-      ? `https://sub.vdrk.site/v2/tv/${encodeURIComponent(tmdbId)}/${season}/${episode}`
-      : `https://sub.vdrk.site/v2/movie/${encodeURIComponent(tmdbId)}`;
-  try {
-    const res = await get(endpoint, {
-      headers: { Accept: "application/json", "user-agent": UA },
-      signal: AbortSignal.timeout(2000),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as Array<{ label?: string; file?: string }>;
-    if (!Array.isArray(data)) return [];
+      ? `tv/${encodeURIComponent(tmdbId)}/${season}/${episode}`
+      : `movie/${encodeURIComponent(tmdbId)}`;
+  const startedAt = Date.now();
+  const totalBudgetMs = 2000;
+  let data: Array<{ label?: string; file?: string }> | null = null;
 
-    const candidates: Array<{ lang: string; label: string; url: string }> = [];
-    const seenUrls = new Set<string>();
-    const perLangCount = new Map<string, number>();
-
-    for (const entry of data) {
-      if (!entry?.file || !entry?.label || !isHttpUrl(entry.file)) continue;
-      if (seenUrls.has(entry.file)) continue;
-      const baseWord = entry.label.split(/\s*[-–—(:]/)[0]?.trim() || entry.label.trim();
-      const code = normalizeLang(baseWord);
-      if (!code || !/^[a-z]{2}$/.test(code) || !languageName(code, "en")) continue;
-      const count = perLangCount.get(code) ?? 0;
-      if (count >= 2) continue;
-      seenUrls.add(entry.file);
-      perLangCount.set(code, count + 1);
-
-      const langName = LANG_NAMES[code] || languageName(code, "en") || code.toUpperCase();
-      const suffix = /\bsdh\b|\bhi\b/i.test(entry.label) ? " · SDH" : "";
-      const label = count === 0 ? `${langName}${suffix}` : `${langName} (${count + 1})${suffix}`;
-      candidates.push({
-        lang: code,
-        label: label.slice(0, 100),
-        url: `/api/proxy?url=${encodeURIComponent(entry.file)}&format=vtt`,
+  for (const version of ["v2", "v1"] as const) {
+    const remainingMs = totalBudgetMs - (Date.now() - startedAt);
+    if (remainingMs <= 100) break;
+    try {
+      const res = await get(`https://sub.vdrk.site/${version}/${pathPart}`, {
+        headers: { Accept: "application/json", "user-agent": UA },
+        signal: AbortSignal.timeout(remainingMs),
       });
+      if (!res.ok) continue;
+      const parsed = (await res.json().catch(() => null)) as Array<{ label?: string; file?: string }> | null;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        data = parsed;
+        break;
+      }
+    } catch {
+      // try next version endpoint
     }
-
-    candidates.sort((a, b) => {
-      const pA = a.lang === "en" ? 0 : a.lang === "ro" ? 1 : 2;
-      const pB = b.lang === "en" ? 0 : b.lang === "ro" ? 1 : 2;
-      return pA - pB;
-    });
-
-    return candidates.slice(0, MAX_SUBTITLES).map((c, idx) => ({
-      id: 6000 + idx,
-      url: c.url,
-      label: c.label,
-      lang: c.lang,
-    }));
-  } catch {
-    return [];
   }
+  if (!data || data.length === 0) return [];
+
+  const candidates: Array<{ lang: string; label: string; url: string }> = [];
+  const seenUrls = new Set<string>();
+  const perLangCount = new Map<string, number>();
+
+  for (const entry of data) {
+    if (!entry?.file || !entry?.label || !isHttpUrl(entry.file)) continue;
+    if (seenUrls.has(entry.file)) continue;
+    const baseWord = entry.label.split(/\s*[-–—(:]/)[0]?.replace(/\d+$/, "").trim() || entry.label.trim();
+    const code = normalizeLang(baseWord);
+    if (!code || !/^[a-z]{2}$/.test(code) || !languageName(code, "en")) continue;
+    const count = perLangCount.get(code) ?? 0;
+    if (count >= 2) continue;
+    seenUrls.add(entry.file);
+    perLangCount.set(code, count + 1);
+
+    const langName = LANG_NAMES[code] || languageName(code, "en") || code.toUpperCase();
+    const suffix = /\bsdh\b|\bhi\b/i.test(entry.label) ? " · SDH" : "";
+    const label = count === 0 ? `${langName}${suffix}` : `${langName} (${count + 1})${suffix}`;
+    candidates.push({
+      lang: code,
+      label: label.slice(0, 100),
+      url: `/api/proxy?url=${encodeURIComponent(entry.file)}&format=vtt`,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    const pA = a.lang === "en" ? 0 : a.lang === "ro" ? 1 : 2;
+    const pB = b.lang === "en" ? 0 : b.lang === "ro" ? 1 : 2;
+    return pA - pB;
+  });
+
+  return candidates.slice(0, MAX_SUBTITLES).map((c, idx) => ({
+    id: 6000 + idx,
+    url: c.url,
+    label: c.label,
+    lang: c.lang,
+  }));
 }
 
-/** The extras as the server looks for them: the subtitle site, VDRK/YTS/Gestdown, Romanian sites and the Romanian dub catalogue, all at once. */
-export const lookForExtras: ExtrasLookup = (ask, get) => ({
-  listed: (ask.imdbId
-    ? Promise.all([
-        listedSubtitles(get, ask.imdbId, ask.isTv ? ask.season : undefined, ask.isTv ? ask.episode : undefined, ask.title).catch((): SubtitleTrack[] => []),
-        vdrkSubtitles(get, ask.tmdbId, ask.isTv, ask.season, ask.episode).catch((): SubtitleTrack[] => []),
-      ]).then(([osListed, vdrkListed]) => [...vdrkListed, ...osListed])
-    : Promise.resolve([]))
-    .catch((): SubtitleTrack[] => [])
-    .then(async (listed) => {
-      const hasGoodEn = listed.some((s) => (s.lang === "en" || s.lang === "eng") && releaseRank(s.label) <= 3);
-      const hasGoodRo = listed.some((s) => (s.lang === "ro" || s.lang === "ron" || s.lang === "rum") && releaseRank(s.label) <= 3);
-      if (ask.isTv && (!hasGoodEn || !hasGoodRo || listed.length === 0)) {
-        const fallback = await seasonPackSubtitles(ask).catch((): SubtitleTrack[] => []);
-        return [...listed, ...fallback];
+/** The extras as the server looks for them: fast OpenSubtitles/VDRK, independent YTS/TVSubtitles fallback, Romanian sites, and Romanian dub catalogue, all at once. */
+export const lookForExtras: ExtrasLookup = (ask, get) => {
+  const fastListed = Promise.all([
+    ask.imdbId
+      ? listedSubtitles(get, ask.imdbId, ask.isTv ? ask.season : undefined, ask.isTv ? ask.episode : undefined, ask.title).catch((): SubtitleTrack[] => [])
+      : Promise.resolve([] as SubtitleTrack[]),
+    vdrkSubtitles(get, ask.tmdbId, ask.isTv, ask.season, ask.episode).catch((): SubtitleTrack[] => []),
+  ])
+    .then(([osListed, vdrkListed]) => [...vdrkListed, ...osListed])
+    .catch((): SubtitleTrack[] => []);
+
+  const fallback = fastListed
+    .then(async (fast) => {
+      const hasGoodEn = fast.some((s) => (s.lang === "en" || s.lang === "eng") && releaseRank(s.label) <= 3);
+      const hasGoodRo = fast.some((s) => (s.lang === "ro" || s.lang === "ron" || s.lang === "rum") && releaseRank(s.label) <= 3);
+      if (ask.isTv && (!hasGoodEn || !hasGoodRo || fast.length === 0)) {
+        return await seasonPackSubtitles(ask).catch((): SubtitleTrack[] => []);
       }
-      if (!ask.isTv && ask.imdbId && (!hasGoodEn || !hasGoodRo)) {
-        const ytsSubs = await movieFallbackSubtitles(ask).catch((): SubtitleTrack[] => []);
-        return [...listed, ...ytsSubs];
+      if (!ask.isTv && ask.imdbId && !hasGoodEn) {
+        return await movieFallbackSubtitles(ask).catch((): SubtitleTrack[] => []);
       }
-      return listed;
-    }),
-  romanian: (async () => {
-    const { getRomanianSubtitleManager } = await import("../../subtitles/romanian");
-    return getRomanianSubtitleManager().getSubtitles({ imdbId: ask.imdbId, tmdbId: ask.tmdbId, title: ask.title, season: ask.season, episode: ask.episode });
-  })(),
-  dub: (async () => {
-    const { getRomanianDubSource } = await import("../../dubs/romanian");
-    const roDub = await getRomanianDubSource({ tmdbId: ask.tmdbId, imdbId: ask.imdbId, title: ask.title ?? "", type: ask.isTv ? "tv" : "movie", season: ask.season, episode: ask.episode });
-    return roDub ? { label: "Română (Dublat)", stream: roDub.stream, subtitles: roDub.subtitles } : undefined;
-  })(),
-});
+      return [];
+    })
+    .catch((): SubtitleTrack[] => []);
+
+  return {
+    listed: fastListed,
+    fallback,
+    romanian: (async () => {
+      const { getRomanianSubtitleManager } = await import("../../subtitles/romanian");
+      return getRomanianSubtitleManager().getSubtitles({ imdbId: ask.imdbId, tmdbId: ask.tmdbId, title: ask.title, season: ask.season, episode: ask.episode });
+    })(),
+    dub: (async () => {
+      const { getRomanianDubSource } = await import("../../dubs/romanian");
+      const roDub = await getRomanianDubSource({ tmdbId: ask.tmdbId, imdbId: ask.imdbId, title: ask.title ?? "", type: ask.isTv ? "tv" : "movie", season: ask.season, episode: ask.episode });
+      return roDub ? { label: "Română (Dublat)", stream: roDub.stream, subtitles: roDub.subtitles } : undefined;
+    })(),
+  };
+};
 
 /** What of the extras has come within `graceMs`: each that has not (or that failed) is as if it had found nothing. */
 async function extrasByThen(extras: Extras, graceMs: number): Promise<[SubtitleTrack[], SubtitleTrack[], AlternateSource | undefined]> {
   let timer: NodeJS.Timeout | undefined;
+  let earlyTimer: NodeJS.Timeout | undefined;
   let doneEarly: (() => void) | undefined;
   const over = new Promise<void>((done) => {
     doneEarly = done;
@@ -1010,16 +1161,23 @@ async function extrasByThen(extras: Extras, graceMs: number): Promise<[SubtitleT
       const hasEn = tracks.some((s) => s.lang === "en" || s.lang === "eng");
       const hasRo = tracks.some((s) => s.lang === "ro" || s.lang === "ron" || s.lang === "rum");
       if ((hasEn && hasRo) || tracks.length >= 8) {
-        setTimeout(() => doneEarly?.(), 100);
+        earlyTimer = setTimeout(() => doneEarly?.(), 100);
       }
     })
     .catch(() => {});
 
   const began = performance.now();
   try {
-    return await Promise.all([byThen(extras.listed, []), byThen(extras.romanian, []), byThen(extras.dub, undefined)]);
+    const [listed, fallback, romanian, dub] = await Promise.all([
+      byThen(extras.listed, []),
+      byThen(extras.fallback ?? Promise.resolve([]), []),
+      byThen(extras.romanian, []),
+      byThen(extras.dub, undefined),
+    ]);
+    return [[...listed, ...fallback], romanian, dub];
   } finally {
     clearTimeout(timer);
+    clearTimeout(earlyTimer);
     noteExtrasWait(performance.now() - began); // (the part of a slow look-up that is the extras' and not the stream's, on its `resolve` line)
   }
 }
@@ -1574,15 +1732,44 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
               const prefAudio = url.searchParams.get("audio") || (url.searchParams.get("mode") === "dub" ? "eng" : undefined);
               const hiMode: "sub" | "dub" = prefAudio === "eng" ? "dub" : "sub";
 
+              const normalizeHiSubLang = (raw: string): string => {
+                const base = raw.split(/\s*[\(\[\-–—]/)[0]?.trim() || raw;
+                return normalizeLang(base) || "en";
+              };
+
               const buildHiAnimeResult = async (resolved: Awaited<ReturnType<typeof resolveHiAnimeEpisodeStream>>): Promise<ResolveResult | null> => {
                 if (!resolved) return null;
                 const proxiedUrl = streamAddress(resolved.stream.src, resolved.embedUrl, process.env, false);
-                const hiSubs: SubtitleTrack[] = resolved.stream.subtitles.map((sub, idx) => ({
-                  id: idx,
-                  url: `/api/proxy?url=${encodeURIComponent(sub.src)}&format=vtt`,
-                  label: (sub.label || sub.lang).slice(0, 100),
-                  lang: normalizeLang(sub.lang) || "en",
-                }));
+
+                const subGroups: Array<{ tracks: typeof resolved.stream.subtitles; referer: string }> =
+                  resolved.type === "dub"
+                    ? [
+                        ...(resolved.alternate?.type === "sub"
+                          ? [{ tracks: resolved.alternate.stream.subtitles, referer: resolved.alternate.embedUrl }]
+                          : []),
+                        { tracks: resolved.stream.subtitles, referer: resolved.embedUrl },
+                      ]
+                    : [
+                        { tracks: resolved.stream.subtitles, referer: resolved.embedUrl },
+                        ...(resolved.alternate
+                          ? [{ tracks: resolved.alternate.stream.subtitles, referer: resolved.alternate.embedUrl }]
+                          : []),
+                      ];
+
+                const seenHiSubs = new Set<string>();
+                const hiSubs: SubtitleTrack[] = [];
+                for (const group of subGroups) {
+                  for (const sub of group.tracks) {
+                    if (seenHiSubs.has(sub.src)) continue;
+                    seenHiSubs.add(sub.src);
+                    hiSubs.push({
+                      id: hiSubs.length,
+                      url: `/api/proxy?url=${encodeURIComponent(sub.src)}&referer=${encodeURIComponent(group.referer)}&format=vtt`,
+                      label: (sub.label || sub.lang).slice(0, 100),
+                      lang: normalizeHiSubLang(sub.lang),
+                    });
+                  }
+                }
 
                 pendingExtras ??= askExtras(tmdbImdbId);
                 const [listed, roSubs] = pendingExtras
@@ -1602,7 +1789,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
                       type: "hls",
                       directUrl: resolved.alternate.stream.src,
                     },
-                    ...(resolved.alternate.type === "sub" && subList ? { subtitles: subList } : {}),
+                    ...(subList ? { subtitles: subList } : {}),
                   });
                 } else if (resolved.altDubStream) {
                   alternates.push({
@@ -1612,6 +1799,7 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
                       type: "hls",
                       directUrl: resolved.altDubStream.stream.src,
                     },
+                    ...(subList ? { subtitles: subList } : {}),
                   });
                 }
 
@@ -1898,6 +2086,48 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         };
       };
 
+      const buildVidNestResult = async (vn: VidNestResolvedStream): Promise<ResolveResult> => {
+        const imdbId = tmdbImdbId;
+        pendingExtras ??= askExtras(imdbId);
+        const [listed, roSubs, dub] = pendingExtras
+          ? await extrasByThen(pendingExtras, vn.subtitles.length > 0 ? Math.min(extrasGraceMs, 300) : extrasGraceMs)
+          : [[], [], undefined];
+        const subList = finalSubtitles([...roSubs, ...vn.subtitles, ...listed]);
+
+        const sInfo = isTv ? seriesAt(Number(s || "1"), Number(e || "1")) : undefined;
+
+        const proxiedUrl = streamAddress(vn.streamUrl, vn.referer, process.env, false);
+        const alternates: AlternateSource[] = vn.alternates.map((alt) => ({
+          label: alt.label,
+          stream: {
+            url: streamAddress(alt.url, alt.referer, process.env, false),
+            type: alt.type,
+            directUrl: alt.url,
+          },
+          ...(subList ? { subtitles: subList } : {}),
+        }));
+
+        if (dub) alternates.unshift(dub);
+        const cappedAlternates = alternates.slice(0, MAX_ALTERNATES);
+
+        return {
+          status: "success",
+          resolver: "filmpire",
+          media: {
+            title: title.slice(0, 300),
+            stream: {
+              url: proxiedUrl,
+              type: vn.type,
+              directUrl: vn.streamUrl,
+            },
+            ...(subList ? { subtitles: subList } : {}),
+            ...(cappedAlternates.length > 0 ? { alternates: cappedAlternates } : {}),
+            ...(sInfo ? { series: sInfo } : {}),
+            page: url.href,
+          },
+        };
+      };
+
       const buildVidLinkResult = async (vl: VidLinkResolvedStream, reqS: string | null = s, reqE: string | null = e): Promise<ResolveResult> => {
         const imdbId = tmdbImdbId;
         pendingExtras ??= askExtras(imdbId);
@@ -1974,12 +2204,31 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             try {
               const vr = await runVidRock(3000);
               if (vr) {
+                backupAdded = true;
                 alternates.push({
                   label: "Server 2 (VidRock)",
                   stream: {
                     url: streamAddress(vr.streamUrl, vr.referer, process.env, false),
                     type: vr.type,
                     directUrl: vr.streamUrl,
+                  },
+                  ...(subList ? { subtitles: subList } : {}),
+                });
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (!backupAdded) {
+            try {
+              const vn = await runVidNest(3000);
+              if (vn) {
+                alternates.push({
+                  label: "Server 2 (VidNest)",
+                  stream: {
+                    url: streamAddress(vn.streamUrl, vn.referer, process.env, false),
+                    type: vn.type,
+                    directUrl: vn.streamUrl,
                   },
                   ...(subList ? { subtitles: subList } : {}),
                 });
@@ -2055,6 +2304,16 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         return vidrockPromise;
       };
 
+      let vidnestPromise: Promise<VidNestResolvedStream | null> | undefined;
+      const runVidNest = (timeoutMs = 4500): Promise<VidNestResolvedStream | null> => {
+        vidnestPromise ??= getPlayerSeasonEpisode()
+          .then(([playerS, playerE]) =>
+            resolveVidNestStream(get, id, isTv, playerS, playerE, timeoutMs, shouldProbeStreamHost ? isBlockedHost : undefined),
+          )
+          .catch(() => null);
+        return vidnestPromise;
+      };
+
       const fallbackStreams = async (): Promise<ResolveResult | null> => {
         const [playerS, playerE] = await getPlayerSeasonEpisode();
 
@@ -2099,6 +2358,14 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
             // ignore
           }
 
+          // Priority #6 for Anime: VidNest fallback
+          try {
+            const vn = await runVidNest(4500);
+            if (vn) return await buildVidNestResult(vn);
+          } catch {
+            // ignore
+          }
+
           return null;
         }
 
@@ -2122,6 +2389,14 @@ export function createFilmpireAdapter(options: FilmpireAdapterOptions = {}): Sit
         try {
           const vr = await runVidRock(4000);
           if (vr) return await buildVidRockResult(vr);
+        } catch {
+          // ignore
+        }
+
+        // Priority #4 for Western Movies & Series: VidNest (AES-GCM HLS via flixhq/yflix/rogflix)
+        try {
+          const vn = await runVidNest(4500);
+          if (vn) return await buildVidNestResult(vn);
         } catch {
           // ignore
         }

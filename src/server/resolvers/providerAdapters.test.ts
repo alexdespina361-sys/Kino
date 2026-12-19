@@ -115,7 +115,7 @@ describe("the filmpire adapter", () => {
     const res = await createFilmpireAdapter({ fetch: net.fetch }).resolve(MOVIE);
     expect(res.status).toBe("success");
     if (res.status === "success") expect(res.media.stream.directUrl).toBe("https://cdn.example/a.m3u8?token=a-token&bypass_localize=true");
-    expect(new Set(net.asked.map((url) => url.hostname))).toEqual(new Set(["api.themoviedb.org", "screenfetch4.cyou", "container.example", "player.example", "api.player.example", "cdn.example"]));
+    expect(new Set(net.asked.map((url) => url.hostname))).toEqual(new Set(["api.themoviedb.org", "screenfetch4.cyou", "container.example", "player.example", "api.player.example", "cdn.example", "sub.vdrk.site"]));
     expect(global).not.toHaveBeenCalled();
   });
 
