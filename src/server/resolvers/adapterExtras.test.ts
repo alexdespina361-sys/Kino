@@ -308,6 +308,7 @@ describe("subtitle quality scoring and ranking", () => {
       listed: Promise.resolve([
         { id: 0, url: "/api/proxy?url=https%3A%2F%2Fsubs.example%2Fen.vtt&format=vtt", label: "English", lang: "en" },
       ]),
+      vdrk: new Promise(() => {}),
       fallback: new Promise(() => {}),
       romanian: Promise.resolve([]),
       dub: Promise.resolve(undefined),

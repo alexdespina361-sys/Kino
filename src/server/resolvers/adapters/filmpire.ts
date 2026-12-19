@@ -858,6 +858,7 @@ export interface ExtrasAsk {
  */
 export interface Extras {
   listed: Promise<SubtitleTrack[]>;
+  vdrk?: Promise<SubtitleTrack[]>;
   fallback?: Promise<SubtitleTrack[]>;
   romanian: Promise<SubtitleTrack[]>;
   dub: Promise<AlternateSource | undefined>;
@@ -1029,7 +1030,7 @@ async function movieFallbackSubtitles(ask: ExtrasAsk): Promise<SubtitleTrack[]> 
   return getFallbackSubtitleManager().getMovieSubtitles(ask.imdbId, ask.title);
 }
 
-/** Keyless multi-language TMDB VTT subtitle source (sub.vdrk.site, /v2 with /v1 fallback). */
+/** Keyless multi-language TMDB VTT subtitle source (sub.vdrk.site, /v2 and /v1 in parallel, preferring /v2). */
 export async function vdrkSubtitles(
   get: typeof fetch,
   tmdbId: string,
@@ -1041,28 +1042,23 @@ export async function vdrkSubtitles(
     isTv && season && episode
       ? `tv/${encodeURIComponent(tmdbId)}/${season}/${episode}`
       : `movie/${encodeURIComponent(tmdbId)}`;
-  const startedAt = Date.now();
-  const totalBudgetMs = 2000;
-  let data: Array<{ label?: string; file?: string }> | null = null;
 
-  for (const version of ["v2", "v1"] as const) {
-    const remainingMs = totalBudgetMs - (Date.now() - startedAt);
-    if (remainingMs <= 100) break;
+  const fetchVersion = async (version: "v2" | "v1"): Promise<Array<{ label?: string; file?: string }> | null> => {
     try {
       const res = await get(`https://sub.vdrk.site/${version}/${pathPart}`, {
         headers: { Accept: "application/json", "user-agent": UA },
-        signal: AbortSignal.timeout(remainingMs),
+        signal: AbortSignal.timeout(1200),
       });
-      if (!res.ok) continue;
+      if (!res.ok) return null;
       const parsed = (await res.json().catch(() => null)) as Array<{ label?: string; file?: string }> | null;
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        data = parsed;
-        break;
-      }
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
     } catch {
-      // try next version endpoint
+      return null;
     }
-  }
+  };
+
+  const [v2Res, v1Res] = await Promise.all([fetchVersion("v2"), fetchVersion("v1")]);
+  const data = v2Res ?? v1Res;
   if (!data || data.length === 0) return [];
 
   const candidates: Array<{ lang: string; label: string; url: string }> = [];
@@ -1104,19 +1100,17 @@ export async function vdrkSubtitles(
   }));
 }
 
-/** The extras as the server looks for them: fast OpenSubtitles/VDRK, independent YTS/TVSubtitles fallback, Romanian sites, and Romanian dub catalogue, all at once. */
+/** The extras as the server looks for them: OpenSubtitles, VDRK, independent YTS/TVSubtitles fallback, Romanian sites, and Romanian dub catalogue, all at once. */
 export const lookForExtras: ExtrasLookup = (ask, get) => {
-  const fastListed = Promise.all([
-    ask.imdbId
-      ? listedSubtitles(get, ask.imdbId, ask.isTv ? ask.season : undefined, ask.isTv ? ask.episode : undefined, ask.title).catch((): SubtitleTrack[] => [])
-      : Promise.resolve([] as SubtitleTrack[]),
-    vdrkSubtitles(get, ask.tmdbId, ask.isTv, ask.season, ask.episode).catch((): SubtitleTrack[] => []),
-  ])
-    .then(([osListed, vdrkListed]) => [...vdrkListed, ...osListed])
-    .catch((): SubtitleTrack[] => []);
+  const osListed = (ask.imdbId
+    ? listedSubtitles(get, ask.imdbId, ask.isTv ? ask.season : undefined, ask.isTv ? ask.episode : undefined, ask.title).catch((): SubtitleTrack[] => [])
+    : Promise.resolve([] as SubtitleTrack[]));
 
-  const fallback = fastListed
-    .then(async (fast) => {
+  const vdrkListed = vdrkSubtitles(get, ask.tmdbId, ask.isTv, ask.season, ask.episode).catch((): SubtitleTrack[] => []);
+
+  const fallback = Promise.all([osListed, vdrkListed])
+    .then(async ([osSubs, vdrkSubs]) => {
+      const fast = [...vdrkSubs, ...osSubs];
       const hasGoodEn = fast.some((s) => (s.lang === "en" || s.lang === "eng") && releaseRank(s.label) <= 3);
       const hasGoodRo = fast.some((s) => (s.lang === "ro" || s.lang === "ron" || s.lang === "rum") && releaseRank(s.label) <= 3);
       if (ask.isTv && (!hasGoodEn || !hasGoodRo || fast.length === 0)) {
@@ -1130,7 +1124,8 @@ export const lookForExtras: ExtrasLookup = (ask, get) => {
     .catch((): SubtitleTrack[] => []);
 
   return {
-    listed: fastListed,
+    listed: osListed,
+    vdrk: vdrkListed,
     fallback,
     romanian: (async () => {
       const { getRomanianSubtitleManager } = await import("../../subtitles/romanian");
@@ -1168,13 +1163,14 @@ async function extrasByThen(extras: Extras, graceMs: number): Promise<[SubtitleT
 
   const began = performance.now();
   try {
-    const [listed, fallback, romanian, dub] = await Promise.all([
+    const [listed, vdrk, fallback, romanian, dub] = await Promise.all([
       byThen(extras.listed, []),
+      byThen(extras.vdrk ?? Promise.resolve([]), []),
       byThen(extras.fallback ?? Promise.resolve([]), []),
       byThen(extras.romanian, []),
       byThen(extras.dub, undefined),
     ]);
-    return [[...listed, ...fallback], romanian, dub];
+    return [[...vdrk, ...listed, ...fallback], romanian, dub];
   } finally {
     clearTimeout(timer);
     clearTimeout(earlyTimer);
